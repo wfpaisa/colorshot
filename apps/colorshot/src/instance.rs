@@ -43,8 +43,27 @@ pub fn acquire(path: &Path, command: &Command) -> io::Result<Option<Instance>> {
 }
 
 fn send(path: &Path, command: &Command) -> io::Result<()> {
-    let mut stream = UnixStream::connect(path)?;
-    stream.write_all(format!("{}\n", command.to_line()).as_bytes())
+    // Si la instancia principal acaba de tomar el candado y aún está creando el socket,
+    // reintenta brevemente antes de dar error.
+    let mut last_err = None;
+    for attempt in 0..20 {
+        match UnixStream::connect(path) {
+            Ok(mut stream) => {
+                return stream.write_all(format!("{}\n", command.to_line()).as_bytes());
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) && attempt < 19 =>
+            {
+                last_err = Some(error);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "socket unavailable")))
 }
 
 pub fn read(stream: UnixStream) -> Option<Command> {

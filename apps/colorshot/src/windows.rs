@@ -332,6 +332,10 @@ impl eframe::App for PreviewHost {
         [0.; 4]
     }
 
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        frame::release_hook(ctx, raw);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.app.is_none() {
@@ -411,7 +415,7 @@ enum Phase {
 
 struct PreviewApp {
     preview: Preview,
-    image: image::RgbaImage,
+    image: std::sync::Arc<image::RgbaImage>,
     // PNG rápido que dejó el proceso que capturó; se borra al salir si la captura quedó
     // guardada y ningún editor o pin lo recibió.
     temp: Option<PathBuf>,
@@ -422,6 +426,8 @@ struct PreviewApp {
     results: std::sync::mpsc::Receiver<(preview::Status, Option<PathBuf>)>,
     // Para el botón «Guardar»: otro guardado por el mismo canal.
     sender: std::sync::mpsc::Sender<(preview::Status, Option<PathBuf>)>,
+    // Hilos de guardado en curso: se esperan al salir para no perder ni truncar archivos.
+    saves: Vec<std::thread::JoinHandle<()>>,
     settings: Settings,
     copied: bool,
     // Pulsado «Guardar»: se cierra en cuanto el archivo queda guardado.
@@ -473,11 +479,12 @@ impl PreviewApp {
         });
         let (sender, results) = std::sync::mpsc::channel();
         let saver = sender.clone();
+        let image = std::sync::Arc::new(image);
         let job = image.clone();
         let format = settings.format;
         let dir = settings.save_after_capture.then(|| settings.save_dir());
         let repaint = ctx.clone();
-        std::thread::spawn(move || {
+        let save_thread = std::thread::spawn(move || {
             let t = Instant::now();
             let result = save_only(&job, format, dir, copied);
             log::info!("preview: saved in {:?}: {result:?}", t.elapsed());
@@ -496,6 +503,7 @@ impl PreviewApp {
             size: preview::window_size(size / ctx.pixels_per_point()),
             results,
             sender: saver,
+            saves: vec![save_thread],
             settings: settings.clone(),
             copied,
             close_on_save: false,
@@ -572,8 +580,12 @@ impl PreviewApp {
 }
 
 impl Drop for PreviewApp {
-    // Si la recibió un editor o un pin, la borra ese proceso al cargarla.
+    // Espera a que terminen los guardados pendientes antes de salir; si la captura temporal
+    // la recibió un editor o un pin, la borra ese proceso al cargarla.
     fn drop(&mut self) {
+        for handle in self.saves.drain(..) {
+            let _ = handle.join();
+        }
         if !self.temp_shared
             && !self.keep_temp
             && let Some(temp) = &self.temp
@@ -606,7 +618,7 @@ impl PreviewApp {
                 self.preview.path = path;
             }
         }
-        let found = if self.screens.is_empty() {
+        let found = if self.screens.is_empty() || self.target.is_some() {
             None
         } else {
             self.overlays(&ctx, ppp)
@@ -659,10 +671,11 @@ impl PreviewApp {
                 let (job, sender, repaint) = (self.image.clone(), self.sender.clone(), ctx.clone());
                 let (format, dir, copied) =
                     (self.settings.format, self.settings.save_dir(), self.copied);
-                std::thread::spawn(move || {
+                self.saves.retain(|h| !h.is_finished());
+                self.saves.push(std::thread::spawn(move || {
                     let _ = sender.send(save_only(&job, format, Some(dir), copied));
                     repaint.request_repaint();
-                });
+                }));
             }
             Some(PreviewAction::Pin) => {
                 self.temp_shared |= self.temp.as_ref() == Some(&self.preview.path);
@@ -700,7 +713,6 @@ pub fn run_scan(runtime: &tokio::runtime::Runtime, temp: &Path) -> anyhow::Resul
         ))
     });
     let (sender, result) = std::sync::mpsc::channel();
-    let job = image.clone();
     let mut options = native(
         ViewportBuilder::default()
             .with_title("colorshot scan")
@@ -721,9 +733,10 @@ pub fn run_scan(runtime: &tokio::runtime::Runtime, temp: &Path) -> anyhow::Resul
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
+            let texture = scan_texture(&cc.egui_ctx, &image);
             let ctx = cc.egui_ctx.clone();
             std::thread::spawn(move || {
-                let outcome = recognize::recognize(&job)
+                let outcome = recognize::recognize(&image)
                     .map_err(anyhow::Error::from)
                     .and_then(|found| crate::flows::notify_result(&found));
                 let _ = sender.send(match outcome {
@@ -736,7 +749,7 @@ pub fn run_scan(runtime: &tokio::runtime::Runtime, temp: &Path) -> anyhow::Resul
                 ctx.request_repaint();
             });
             Ok(Box::new(ScanApp {
-                texture: scan_texture(&cc.egui_ctx, &image),
+                texture,
                 scan: colorshot_ui::scan::Scan::new(),
                 area,
                 placed: false,
@@ -1191,12 +1204,22 @@ pub fn run_editor(capture: Capture) -> anyhow::Result<()> {
                 results,
                 finished,
                 running: 0,
+                closing: false,
                 focus: if at.is_some() { 3 } else { 0 },
             }))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
+enum EditorJob {
+    Scan(bool, String),
+    /// Copia o guardado en segundo plano; `close_on_err` cierra igualmente (acción de `Esc`).
+    Finish {
+        result: Result<(), String>,
+        close_on_err: bool,
+    },
+}
+
 struct EditorApp {
     editor: Editor,
     // Colores del marco: el editor siempre es oscuro.
@@ -1207,11 +1230,12 @@ struct EditorApp {
     tablet: Option<Tablet>,
     settings: Settings,
     // Copiar, guardar y reconocer tardan segundos con capturas grandes: corren en otro hilo
-    // y devuelven el aviso para la barra. En el hilo de la ventana GNOME la daba por colgada.
-    // Con `Some(ok)`, el aviso es el resultado de una lectura OCR.
-    results: std::sync::mpsc::Sender<(String, Option<bool>)>,
-    finished: std::sync::mpsc::Receiver<(String, Option<bool>)>,
+    // para que GNOME no dé la ventana por colgada.
+    results: std::sync::mpsc::Sender<EditorJob>,
+    finished: std::sync::mpsc::Receiver<EditorJob>,
     running: usize,
+    // Hay un copiar/guardar/cerrar en curso: evita lanzarlo dos veces con pulsaciones rápidas.
+    closing: bool,
     // Abierto desde la miniatura (otro proceso, sin token de activación): GNOME lo dejaría
     // detrás con «colorshot is ready»; en X11 Mutter acepta pedir el foco sin marca de tiempo.
     // Se pide al tercer cuadro: winit lo ignora mientras eframe no muestra la ventana.
@@ -1221,7 +1245,7 @@ impl EditorApp {
     fn background(
         &mut self,
         ctx: &egui::Context,
-        job: impl FnOnce() -> (String, Option<bool>) + Send + 'static,
+        job: impl FnOnce() -> EditorJob + Send + 'static,
     ) {
         let results = self.results.clone();
         let ctx = ctx.clone();
@@ -1276,34 +1300,56 @@ impl EditorApp {
             }
             ctx.request_repaint();
         }
-        while let Ok((message, scan)) = self.finished.try_recv() {
+        while let Ok(job) = self.finished.try_recv() {
             self.running -= 1;
-            match scan {
-                Some(ok) => self.editor.finish_scan(ok, message),
-                None => self.editor.notify(message),
+            match job {
+                EditorJob::Scan(ok, message) => self.editor.finish_scan(ok, message),
+                EditorJob::Finish { result: Ok(()), .. } => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+                }
+                EditorJob::Finish {
+                    result: Err(error),
+                    close_on_err: true,
+                } => {
+                    log::warn!("Esc action failed: {error}");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                EditorJob::Finish {
+                    result: Err(message),
+                    close_on_err: false,
+                } => {
+                    self.closing = false;
+                    self.editor.notify(message);
+                }
             }
         }
         match self.editor.ui_in(ui, bar) {
-            Some(EditorAction::Close) => {
-                // Esc copia o guarda según las preferencias antes de ocultar.
-                let image = model::render(&self.editor.doc);
-                let result = match self.settings.esc_action {
-                    EscAction::Nothing => Ok(()),
-                    EscAction::Copy => clipboard::copy_image(&image).map_err(anyhow::Error::from),
-                    EscAction::Save => self
-                        .settings
-                        .save_dir()
-                        .and_then(|dir| save::save_with(&image, dir, self.settings.format))
-                        .map(|_| ())
-                        .map_err(anyhow::Error::from),
-                };
-                if let Err(error) = result {
-                    log::warn!("Esc action failed: {error}");
+            Some(EditorAction::Close) if !self.closing => match self.settings.esc_action {
+                EscAction::Nothing => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                EscAction::Copy => {
+                    self.closing = true;
+                    let image = model::render(&self.editor.doc);
+                    self.background(&ctx, move || EditorJob::Finish {
+                        result: clipboard::copy_image(&image).map_err(|e| e.to_string()),
+                        close_on_err: true,
+                    });
                 }
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+                EscAction::Save => {
+                    self.closing = true;
+                    let image = model::render(&self.editor.doc);
+                    let dir = self.settings.save_dir();
+                    let format = self.settings.format;
+                    self.background(&ctx, move || EditorJob::Finish {
+                        result: dir
+                            .and_then(|dir| save::save_with(&image, dir, format))
+                            .map(|_| ())
+                            .map_err(|e| e.to_string()),
+                        close_on_err: true,
+                    });
+                }
+            },
             // Copiar, guardar y fijar terminan la edición: la ventana se cierra si salen bien.
-            Some(EditorAction::Pin(image)) => match spawn("pin", &image, None) {
+            Some(EditorAction::Pin(image)) if !self.closing => match spawn("pin", &image, None) {
                 Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 Err(error) => self.editor.notify(tf("Pin failed: {}", &[&error])),
             },
@@ -1314,26 +1360,32 @@ impl EditorApp {
                         .map_err(anyhow::Error::from)
                         .and_then(|found| crate::flows::notify_result(&found))
                     {
-                        Ok(title) => (tf("Done · {}", &[&title]), Some(true)),
-                        Err(error) => (t(&error.to_string()).to_string(), Some(false)),
+                        Ok(title) => EditorJob::Scan(true, tf("Done · {}", &[&title])),
+                        Err(error) => EditorJob::Scan(false, t(&error.to_string()).to_string()),
                     }
                 });
             }
-            Some(EditorAction::Copy(image)) => match clipboard::copy_image(&image) {
-                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                Err(error) => self.editor.notify(tf("Copy failed: {}", &[&error])),
-            },
-            Some(EditorAction::Save(image)) => {
-                let saved = self
-                    .settings
-                    .save_dir()
-                    .and_then(|dir| save::save_with(&image, dir, self.settings.format));
-                match saved {
-                    Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                    Err(error) => self.editor.notify(tf("Save failed: {}", &[&error])),
-                }
+            Some(EditorAction::Copy(image)) if !self.closing => {
+                self.closing = true;
+                self.background(&ctx, move || EditorJob::Finish {
+                    result: clipboard::copy_image(&image)
+                        .map_err(|error| tf("Copy failed: {}", &[&error])),
+                    close_on_err: false,
+                });
             }
-            None => {}
+            Some(EditorAction::Save(image)) if !self.closing => {
+                self.closing = true;
+                let dir = self.settings.save_dir();
+                let format = self.settings.format;
+                self.background(&ctx, move || EditorJob::Finish {
+                    result: dir
+                        .and_then(|dir| save::save_with(&image, dir, format))
+                        .map(|_| ())
+                        .map_err(|error| tf("Save failed: {}", &[&error])),
+                    close_on_err: false,
+                });
+            }
+            _ => {}
         }
         if self.running > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));

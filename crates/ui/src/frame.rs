@@ -196,6 +196,11 @@ fn grab(ctx: &egui::Context, command: Cmd) {
     ctx.send_viewport_cmd(command);
 }
 
+/// Inicia el arrastre nativo de la ventana y marca el botón para soltarlo en `release_hook`.
+pub fn start_drag(ctx: &egui::Context) {
+    grab(ctx, Cmd::StartDrag);
+}
+
 /// Para `App::raw_input_hook`: suelta el botón que el compositor se quedó en el arrastre.
 pub fn release_hook(ctx: &egui::Context, raw: &mut egui::RawInput) {
     if ctx.data_mut(|d| d.remove_temp::<bool>(grab_id())).is_some() {

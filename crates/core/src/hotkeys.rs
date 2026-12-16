@@ -97,8 +97,13 @@ pub fn install(binary: &str, bindings: &[(&str, String)]) -> Result<(), HotkeyEr
         };
         let path = path(command);
         let item = format!("{ITEM}:{path}");
+        let exe = if binary.contains(char::is_whitespace) || binary.contains('\'') {
+            format!("'{}'", binary.replace('\'', "'\\''"))
+        } else {
+            binary.to_owned()
+        };
         gsettings(&["set", &item, "name", &format!("colorshot: {name}")])?;
-        gsettings(&["set", &item, "command", &format!("{binary} {command}")])?;
+        gsettings(&["set", &item, "command", &format!("{exe} {command}")])?;
         gsettings(&["set", &item, "binding", binding.as_str()])?;
         if !list.contains(&path) {
             list.push(path);

@@ -97,6 +97,7 @@ impl Editor {
             .tip(t("Copy (Ctrl+C)"))
             .clicked()
         {
+            self.commit_text();
             action = Some(EditorAction::Copy(model::render(&self.doc)));
         }
         divider(ui);
@@ -104,6 +105,7 @@ impl Editor {
             .tip(t("Save (Ctrl+S)"))
             .clicked()
         {
+            self.commit_text();
             action = Some(EditorAction::Save(model::render(&self.doc)));
         }
         divider(ui);
@@ -111,6 +113,7 @@ impl Editor {
             .tip(t("Pin to Screen (Ctrl+P)"))
             .clicked()
         {
+            self.commit_text();
             action = Some(EditorAction::Pin(model::render(&self.doc)));
         }
         ui.add_space(14.);
@@ -159,6 +162,7 @@ impl Editor {
                 ui.add_enabled(!self.doc.undo.is_empty(), revert.frame_when_inactive(false));
             if revert.tip(t("Revert all changes")).clicked() {
                 self.commit_text();
+                self.crop = None;
                 self.selected = None;
                 while !self.doc.undo.is_empty() {
                     self.doc.undo();
@@ -291,11 +295,16 @@ impl Editor {
     /// Píxeles originales de la zona `zone` (en píxeles de imagen).
     pub(super) fn selection_image(&self, zone: Rect) -> image::RgbaImage {
         let (w, h) = self.doc.image.dimensions();
-        let x = (zone.min.x.max(0.) as u32).min(w.saturating_sub(1));
-        let y = (zone.min.y.max(0.) as u32).min(h.saturating_sub(1));
-        let cw = (zone.width().round() as u32).clamp(1, w - x);
-        let ch = (zone.height().round() as u32).clamp(1, h - y);
-        image::imageops::crop_imm(&self.doc.image, x, y, cw, ch).to_image()
+        if w == 0 || h == 0 {
+            return image::RgbaImage::new(w, h);
+        }
+        let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(w as f32, h as f32));
+        let clipped = zone.intersect(bounds);
+        let x = (clipped.min.x.floor().max(0.) as u32).min(w - 1);
+        let y = (clipped.min.y.floor().max(0.) as u32).min(h - 1);
+        let right = (clipped.max.x.ceil().max(0.) as u32).clamp(x + 1, w);
+        let bottom = (clipped.max.y.ceil().max(0.) as u32).clamp(y + 1, h);
+        image::imageops::crop_imm(&self.doc.image, x, y, right - x, bottom - y).to_image()
     }
 
     /// Aviso («Copied», …) en la esquina inferior izquierda del lienzo, sobre un fondo propio

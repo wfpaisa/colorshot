@@ -309,20 +309,39 @@ pub fn paint_canvas(painter: &egui::Painter, rect: egui::Rect) {
 }
 
 /// Solo los cuadros claros de la cuadrícula, para pintarlos sobre otro fondo.
+/// Usa una textura repetida de 2×2 (un solo quad por cuadro) en vez de miles de rectángulos.
 pub fn paint_checker(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
-    for y in 0..(rect.height() / 12.).ceil() as i32 {
-        for x in 0..(rect.width() / 12.).ceil() as i32 {
-            if (x + y) % 2 == 0 {
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        rect.min + egui::vec2(x as f32 * 12., y as f32 * 12.),
-                        egui::vec2(12., 12.),
-                    )
-                    .intersect(rect),
-                    0.,
-                    color,
-                );
-            }
-        }
+    if !rect.is_positive() {
+        return;
     }
+    let ctx = painter.ctx();
+    let id = egui::Id::new("theme-checker-texture");
+    let texture = ctx
+        .data(|d| d.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let image = egui::ColorImage {
+                size: [2, 2],
+                source_size: egui::vec2(2., 2.),
+                pixels: vec![
+                    Color32::WHITE,
+                    Color32::TRANSPARENT,
+                    Color32::TRANSPARENT,
+                    Color32::WHITE,
+                ],
+            };
+            let options = egui::TextureOptions {
+                magnification: egui::TextureFilter::Nearest,
+                minification: egui::TextureFilter::Nearest,
+                wrap_mode: egui::TextureWrapMode::Repeat,
+                mipmap_mode: None,
+            };
+            let handle = ctx.load_texture("theme-checker", image, options);
+            ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+            handle
+        });
+    let uv = egui::Rect::from_min_max(
+        egui::Pos2::ZERO,
+        egui::pos2(rect.width() / 24., rect.height() / 24.),
+    );
+    painter.image(texture.id(), rect, uv, color);
 }

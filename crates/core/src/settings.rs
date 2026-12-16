@@ -146,7 +146,7 @@ impl Default for Settings {
     }
 }
 
-fn path() -> Option<PathBuf> {
+pub fn path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("colorshot").join("settings.ron"))
 }
 
@@ -160,12 +160,8 @@ impl Settings {
     }
     pub fn save(&self) -> Result<(), crate::save::SaveError> {
         let path = path().ok_or(crate::save::SaveError::NoConfig)?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let text = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())?;
-        std::fs::write(path, text)?;
-        Ok(())
+        crate::save::write_atomic(&path, text.as_bytes())
     }
     /// Tinte y oscuridad del frosted glass, si está activado.
     pub fn glass(&self) -> Option<Glass> {

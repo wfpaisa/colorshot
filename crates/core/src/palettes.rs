@@ -18,11 +18,12 @@ pub struct Palette {
     pub colors: Vec<Rgb>,
 }
 
-/// Lo que se ve bajo el código HEX de cada color.
+/// Lo que se ve bajo el dato principal de cada color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Secondary {
     #[default]
     Name,
+    Hex,
     Rgb,
     Hsl,
     Hsb,
@@ -32,8 +33,9 @@ pub enum Secondary {
     Lch,
 }
 impl Secondary {
-    pub const ALL: [Secondary; 8] = [
+    pub const ALL: [Secondary; 9] = [
         Secondary::Name,
+        Secondary::Hex,
         Secondary::Rgb,
         Secondary::Hsl,
         Secondary::Hsb,
@@ -71,7 +73,7 @@ impl View {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Palettes {
-    /// Últimos colores del cuentagotas, el más reciente a la derecha.
+    /// Últimos colores del cuentagotas, el más reciente a la izquierda.
     pub picked: Vec<Rgb>,
     pub saved: Vec<Palette>,
     pub secondary: Secondary,
@@ -81,6 +83,19 @@ pub struct Palettes {
 
 pub fn path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("colorshot").join("palettes.ron"))
+}
+
+fn lock_file(path: &std::path::Path) -> Result<std::fs::File, crate::save::SaveError> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("ron.lock"))?;
+    file.lock()?;
+    Ok(file)
 }
 
 impl Palettes {
@@ -93,19 +108,30 @@ impl Palettes {
     }
     pub fn save(&self) -> Result<(), crate::save::SaveError> {
         let path = path().ok_or(crate::save::SaveError::NoConfig)?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let text = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())?;
-        std::fs::write(path, text)?;
-        Ok(())
+        let _lock = lock_file(&path)?;
+        self.write(&path)
     }
-    /// Añade un color del cuentagotas; si ya estaba, pasa al final.
+    /// Lee, modifica y guarda `palettes.ron` bajo candado exclusivo para evitar carreras entre
+    /// procesos (p. ej. el cuentagotas y la ventana de paletas).
+    pub fn update(f: impl FnOnce(&mut Self)) -> Result<(), crate::save::SaveError> {
+        let path = path().ok_or(crate::save::SaveError::NoConfig)?;
+        let _lock = lock_file(&path)?;
+        let mut store = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| ron::from_str(&s).ok())
+            .unwrap_or_default();
+        f(&mut store);
+        store.write(&path)
+    }
+    fn write(&self, path: &std::path::Path) -> Result<(), crate::save::SaveError> {
+        let text = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())?;
+        crate::save::write_atomic(path, text.as_bytes())
+    }
+    /// Añade un color del cuentagotas al principio; si ya estaba, pasa allí.
     pub fn add_picked(&mut self, rgb: Rgb) {
         self.picked.retain(|c| *c != rgb);
-        self.picked.push(rgb);
-        let extra = self.picked.len().saturating_sub(PICKED_MAX);
-        self.picked.drain(..extra);
+        self.picked.insert(0, rgb);
+        self.picked.truncate(PICKED_MAX);
     }
     /// «Palette N» con el primer número libre.
     pub fn next_name(&self, word: &str) -> String {
@@ -368,7 +394,17 @@ pub fn shades(c: Rgb) -> Vec<Rgb> {
         .collect()
 }
 
-/// Luminancia relativa de 0 a 1, para elegir texto claro u oscuro encima.
+/// Contraste WCAG 2.2 en sRGB lineal. No redondear antes de comparar los umbrales.
+pub fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let relative = |c: Rgb| {
+        let [r, g, b] = c.map(to_linear);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let (a, b) = (relative(a), relative(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Brillo aproximado de 0 a 1 en canales sin linealizar.
 pub fn luminance(c: Rgb) -> f32 {
     (0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32) / 255.
 }
@@ -542,8 +578,8 @@ mod tests {
         }
         palettes.add_picked([7, 0, 0]);
         assert_eq!(palettes.picked.len(), PICKED_MAX);
-        assert_eq!(palettes.picked.first(), Some(&[5, 0, 0]));
-        assert_eq!(palettes.picked.last(), Some(&[7, 0, 0]));
+        assert_eq!(palettes.picked.first(), Some(&[7, 0, 0]));
+        assert_eq!(palettes.picked.last(), Some(&[5, 0, 0]));
         let text = ron::to_string(&palettes).unwrap();
         assert_eq!(ron::from_str::<Palettes>(&text).unwrap(), palettes);
     }

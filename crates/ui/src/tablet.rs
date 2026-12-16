@@ -78,10 +78,25 @@ impl State {
 
 pub struct Tablet {
     conn: Connection,
+    qh: QueueHandle<State>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
     events: Arc<Mutex<Vec<Pen>>>,
     cursor: Arc<Mutex<Cursor>>,
     // Último sitio del lápiz, para los botones.
     at: Option<egui::Pos2>,
+}
+
+impl Drop for Tablet {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        // Un sync despierta `blocking_dispatch` antes de que winit libere el `wl_display`.
+        let _ = self.conn.display().sync(&self.qh, ());
+        let _ = self.conn.flush();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 impl Tablet {
@@ -122,12 +137,23 @@ impl Tablet {
             cursor: cursor.clone(),
             inside: None,
         };
-        std::thread::Builder::new()
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let worker = std::thread::Builder::new()
             .name("tablet".into())
-            .spawn(move || while queue.blocking_dispatch(&mut state).is_ok() {})
+            .spawn(move || {
+                while !stop_thread.load(std::sync::atomic::Ordering::Acquire) {
+                    if queue.blocking_dispatch(&mut state).is_err() {
+                        break;
+                    }
+                }
+            })
             .ok()?;
         Some(Self {
             conn,
+            qh,
+            stop,
+            worker: Some(worker),
             events,
             cursor,
             at: None,
@@ -154,6 +180,16 @@ impl Tablet {
             return;
         };
         let zoom = ctx.zoom_factor();
+        let modifiers = raw
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                egui::Event::Key { modifiers, .. }
+                | egui::Event::PointerButton { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_else(|| ctx.input(|i| i.modifiers));
         for pen in events.drain(..) {
             match pen {
                 Pen::Move(pos) => {
@@ -167,7 +203,7 @@ impl Tablet {
                             pos,
                             button,
                             pressed,
-                            modifiers: ctx.input(|i| i.modifiers),
+                            modifiers,
                         });
                     }
                 }
@@ -359,6 +395,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     }
 }
 wayland_client::delegate_noop!(State: ignore WlSeat);
+wayland_client::delegate_noop!(State: ignore wayland_client::protocol::wl_callback::WlCallback);
 wayland_client::delegate_noop!(State: ignore ZwpTabletManagerV2);
 wayland_client::delegate_noop!(State: ignore ZwpTabletV2);
 wayland_client::delegate_noop!(State: ignore ZwpTabletPadRingV2);

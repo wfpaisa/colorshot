@@ -69,6 +69,8 @@ pub struct Preferences {
     // Formatos de la ventana de paletas; viven en `palettes.ron`, con las paletas.
     palette_view: View,
     palette_secondary: Secondary,
+    // Hay cambios en `settings` pendientes de guardar al soltar el puntero.
+    dirty: bool,
 }
 
 impl Preferences {
@@ -96,6 +98,7 @@ impl Preferences {
             color_format: EditorPrefs::load().color_format,
             palette_view: View::default(),
             palette_secondary: Secondary::default(),
+            dirty: false,
         };
         let palettes = Palettes::load();
         preferences.palette_view = palettes.view;
@@ -180,10 +183,14 @@ impl Preferences {
             i18n::set(self.settings.language);
             ui.ctx().request_repaint();
         }
-        if self.settings != before
-            && let Err(error) = self.settings.save()
-        {
-            self.status = Some(tf("Could not save settings: {}", &[&error]));
+        if self.settings != before {
+            self.dirty = true;
+        }
+        if self.dirty && !ui.ctx().input(|i| i.pointer.any_down()) {
+            self.dirty = false;
+            if let Err(error) = self.settings.save() {
+                self.status = Some(tf("Could not save settings: {}", &[&error]));
+            }
         }
     }
 
@@ -395,9 +402,9 @@ impl Preferences {
                 Some(t("Keeps the tray icon and shortcuts ready")),
                 false,
                 |ui| {
-                    let mut enabled = autostart_path().is_some_and(|p| p.is_file());
+                    let mut enabled = autostart_enabled(ui.ctx());
                     if switch(ui, &g, &mut enabled).clicked() {
-                        *status = set_autostart(enabled, binary).err();
+                        *status = set_autostart(ui.ctx(), enabled, binary).err();
                     }
                 },
             );
@@ -610,9 +617,15 @@ impl Preferences {
                 Some(t("Adobe Swatch Exchange (.ase); imports .gpl too")),
                 false,
                 |ui| {
+                    if let Some(msg) = poll_dialog(ui.ctx(), "pref-export-palettes") {
+                        self.status = msg;
+                    }
+                    if let Some(msg) = poll_dialog(ui.ctx(), "pref-import-palettes") {
+                        self.status = msg;
+                    }
                     // De derecha a izquierda: «Export» queda a la derecha.
                     if pill(ui, &g, &format!("{}  {}", icon::EXPORT, t("Export…"))).clicked() {
-                        self.status = export_palettes();
+                        start_dialog(ui.ctx(), "pref-export-palettes", export_palettes);
                     }
                     if pill(
                         ui,
@@ -621,7 +634,7 @@ impl Preferences {
                     )
                     .clicked()
                     {
-                        self.status = import_palettes();
+                        start_dialog(ui.ctx(), "pref-import-palettes", import_palettes);
                     }
                 },
             );
@@ -728,16 +741,17 @@ pub(crate) fn saving(ui: &mut Ui, g: &Gnome, s: &mut Settings, status: &mut Opti
         });
         if save {
             row(ui, g, t("Screenshots folder"), None, true, |ui| {
+                if let Some(Some(dir)) = poll_dialog(ui.ctx(), "pref-pick-folder") {
+                    s.save_dir = Some(dir.into());
+                }
                 let shown = s
                     .save_dir()
                     .map(|p| middle_ellipsis(&p.display().to_string(), 34))
                     .unwrap_or_default();
                 let response = pill(ui, g, &format!("{}  {shown}", icon::FOLDER))
                     .on_hover_text(t("Click to choose a folder · Right-click to reset"));
-                if response.clicked()
-                    && let Some(dir) = pick_folder()
-                {
-                    s.save_dir = Some(dir.into());
+                if response.clicked() {
+                    start_dialog(ui.ctx(), "pref-pick-folder", pick_folder);
                 }
                 if response.secondary_clicked() {
                     s.save_dir = None;
@@ -761,7 +775,7 @@ pub(crate) fn saving(ui: &mut Ui, g: &Gnome, s: &mut Settings, status: &mut Opti
                 },
             );
             if keep {
-                let (count, bytes) = save::temp_usage();
+                let (count, bytes) = cached_temp_usage(ui.ctx());
                 let usage = match count {
                     0 => t("None yet").to_string(),
                     1 => tf("1 image · {}", &[&megabytes(bytes)]),
@@ -774,6 +788,7 @@ pub(crate) fn saving(ui: &mut Ui, g: &Gnome, s: &mut Settings, status: &mut Opti
                             .clicked()
                     {
                         save::purge_temp(std::time::Duration::ZERO);
+                        invalidate_temp_usage(ui.ctx());
                     }
                     if pill(ui, g, &format!("{}  {}", icon::FOLDER_OPEN, t("Show"))).clicked() {
                         let dir = save::temp_dir();
@@ -1546,15 +1561,33 @@ pub(crate) fn autostart_path() -> Option<PathBuf> {
     )
 }
 
+pub(crate) fn autostart_enabled(ctx: &egui::Context) -> bool {
+    let id = egui::Id::new("pref-autostart");
+    ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or_else(|| {
+        let on = autostart_path().is_some_and(|p| p.is_file());
+        ctx.data_mut(|d| d.insert_temp(id, on));
+        on
+    })
+}
+
 /// Crea o borra el lanzador de inicio automático; devuelve el error para la línea de estado.
-pub(crate) fn set_autostart(enabled: bool, binary: &str) -> Result<(), String> {
+pub(crate) fn set_autostart(
+    ctx: &egui::Context,
+    enabled: bool,
+    binary: &str,
+) -> Result<(), String> {
     let path = autostart_path().ok_or(t("No config folder"))?;
+    let exec = if binary.contains(char::is_whitespace) || binary.contains('"') {
+        format!("\"{}\"", binary.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        binary.to_owned()
+    };
     let result = if enabled {
         std::fs::create_dir_all(path.parent().unwrap_or(&path)).and_then(|()| {
             std::fs::write(
                 &path,
                 format!(
-                    "[Desktop Entry]\nType=Application\nName=ColorShot\nExec={binary}\n\
+                    "[Desktop Entry]\nType=Application\nName=ColorShot\nExec={exec}\n\
                      Icon=colorshot\nX-GNOME-Autostart-enabled=true\n"
                 ),
             )
@@ -1562,7 +1595,81 @@ pub(crate) fn set_autostart(enabled: bool, binary: &str) -> Result<(), String> {
     } else {
         std::fs::remove_file(&path)
     };
+    if result.is_ok() {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("pref-autostart"), enabled));
+    }
     result.map_err(|error| tf("Could not change autostart: {}", &[&error]))
+}
+
+fn cached_temp_usage(ctx: &egui::Context) -> (usize, u64) {
+    let id = egui::Id::new("pref-temp-usage");
+    if let Some(Some((at, value))) =
+        ctx.data(|d| d.get_temp::<Option<(std::time::Instant, (usize, u64))>>(id))
+        && at.elapsed() < std::time::Duration::from_secs(2)
+    {
+        return value;
+    }
+    let value = save::temp_usage();
+    ctx.data_mut(|d| d.insert_temp(id, Some((std::time::Instant::now(), value))));
+    value
+}
+
+fn invalidate_temp_usage(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new("pref-temp-usage"),
+            None::<(std::time::Instant, (usize, u64))>,
+        );
+    });
+}
+
+type DialogSlot =
+    std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<Option<String>>>>>;
+
+fn start_dialog(
+    ctx: &egui::Context,
+    key: &'static str,
+    job: impl FnOnce() -> Option<String> + Send + 'static,
+) {
+    let id = egui::Id::new(key);
+    let slot: DialogSlot = ctx
+        .data(|d| d.get_temp::<DialogSlot>(id))
+        .unwrap_or_else(|| {
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            ctx.data_mut(|d| d.insert_temp(id, slot.clone()));
+            slot
+        });
+    let Ok(mut guard) = slot.lock() else {
+        return;
+    };
+    if guard.is_some() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    *guard = Some(rx);
+    drop(guard);
+    let repaint = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(job());
+        repaint.request_repaint();
+    });
+}
+
+fn poll_dialog(ctx: &egui::Context, key: &'static str) -> Option<Option<String>> {
+    let slot = ctx.data(|d| d.get_temp::<DialogSlot>(egui::Id::new(key)))?;
+    let mut guard = slot.lock().ok()?;
+    let rx = guard.as_ref()?;
+    match rx.try_recv() {
+        Ok(value) => {
+            *guard = None;
+            Some(value)
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            *guard = None;
+            None
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+    }
 }
 
 fn pick_folder() -> Option<String> {
@@ -1588,14 +1695,10 @@ fn view_label(view: View) -> &'static str {
     }
 }
 
-/// Cambia `palettes.ron` partiendo de lo que hay en disco: la ventana de paletas puede tenerlo
+/// Cambia `palettes.ron` bajo candado exclusivo: la ventana de paletas puede tenerlo
 /// abierto y lo relee al ver que cambió.
 fn edit_palettes(change: impl FnOnce(&mut Palettes)) -> Result<(), String> {
-    let mut palettes = Palettes::load();
-    change(&mut palettes);
-    palettes
-        .save()
-        .map_err(|error| tf("Could not save palettes: {}", &[&error]))
+    Palettes::update(change).map_err(|error| tf("Could not save palettes: {}", &[&error]))
 }
 
 /// Guarda las paletas en un ASE; devuelve el mensaje para la barra de estado (`None` si se

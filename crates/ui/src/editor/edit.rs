@@ -88,10 +88,12 @@ pub fn handles(shape: &Shape) -> Vec<Pos2> {
 }
 
 /// Lleva el tirador `index` a `p`; en un rectángulo la esquina opuesta queda fija.
-pub fn set_handle(shape: &mut Shape, index: usize, p: Pos2) {
+/// Devuelve el índice que ocupa el tirador tras normalizar el rectángulo (si se voltea).
+pub fn set_handle(shape: &mut Shape, index: usize, p: Pos2) -> usize {
     match shape {
         Shape::Arrow { from, to, .. } | Shape::Line { from, to, .. } => {
             *if index == 0 { from } else { to } = p;
+            index
         }
         Shape::Rect { rect, .. }
         | Shape::Oval { rect, .. }
@@ -104,8 +106,14 @@ pub fn set_handle(shape: &mut Shape, index: usize, p: Pos2) {
                 rect.right_top(),
             ][index % 4];
             *rect = Rect::from_two_pos(opposite, p);
+            match (p.x >= opposite.x, p.y >= opposite.y) {
+                (false, false) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+                (false, true) => 3,
+            }
         }
-        _ => {}
+        _ => index,
     }
 }
 
@@ -152,11 +160,19 @@ mod tests {
         };
         assert!(hit(&rect, egui::pos2(100., 25.), 3.));
         assert!(!hit(&rect, egui::pos2(50., 25.), 3.));
-        // La esquina inferior derecha pasa al otro lado de la opuesta: el rectángulo se voltea.
-        set_handle(&mut rect, 2, egui::pos2(-20., -10.));
+        // La esquina inferior derecha pasa al otro lado de la opuesta: el rectángulo se voltea
+        // y el índice devuelto mantiene fija la esquina original al seguir arrastrando.
+        let handle = set_handle(&mut rect, 2, egui::pos2(-20., -10.));
+        assert_eq!(handle, 0);
         assert_eq!(
             bounds(&rect),
             Rect::from_min_max(egui::pos2(-20., -10.), Pos2::ZERO)
+        );
+        let handle = set_handle(&mut rect, handle, egui::pos2(-40., 15.));
+        assert_eq!(handle, 3);
+        assert_eq!(
+            bounds(&rect),
+            Rect::from_min_max(egui::pos2(-40., 0.), egui::pos2(0., 15.))
         );
         let mut line = Shape::Line {
             from: Pos2::ZERO,

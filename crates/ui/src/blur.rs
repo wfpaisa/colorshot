@@ -31,8 +31,15 @@ pub struct Blur {
     state: State,
     compositor: WlCompositor,
     effect: ExtBackgroundEffectSurfaceV1,
-    /// Última área aplicada (rectángulos en coordenadas lógicas), para no repetirla.
-    applied: Option<Vec<[i32; 4]>>,
+    /// Última área aplicada `(x, y, w, h, radius)` en píxeles enteros, para no recalcularla.
+    applied: Option<[i32; 5]>,
+}
+
+impl Drop for Blur {
+    fn drop(&mut self) {
+        self.effect.destroy();
+        let _ = self.conn.flush();
+    }
 }
 
 impl Blur {
@@ -93,24 +100,29 @@ impl Blur {
     }
     /// Desenfoca el rectángulo redondeado (puntos lógicos) o lo quita con `None`.
     pub fn set(&mut self, area: Option<(egui::Rect, f32)>) {
-        let rects = area.map(|(rect, radius)| region(rect, radius));
-        if rects == self.applied {
+        let key = area.and_then(|(rect, radius)| {
+            let (x, y) = (rect.left().round() as i32, rect.top().round() as i32);
+            let (w, h) = (rect.width().round() as i32, rect.height().round() as i32);
+            (w > 0 && h > 0).then_some([x, y, w, h, radius.round() as i32])
+        });
+        if key == self.applied {
             return;
         }
-        match &rects {
-            Some(rects) => {
+        match (area, key) {
+            (Some((rect, radius)), Some(_)) => {
+                let rects = region(rect, radius);
                 let qh = self.queue.handle();
                 let region = self.compositor.create_region(&qh, ());
                 for [x, y, w, h] in rects {
-                    region.add(*x, *y, *w, *h);
+                    region.add(x, y, w, h);
                 }
                 self.effect.set_blur_region(Some(&region));
                 region.destroy();
             }
-            None => self.effect.set_blur_region(None),
+            _ => self.effect.set_blur_region(None),
         }
         let _ = self.conn.flush();
-        self.applied = rects;
+        self.applied = key;
     }
 }
 
@@ -119,6 +131,9 @@ impl Blur {
 fn region(rect: egui::Rect, radius: f32) -> Vec<[i32; 4]> {
     let (x, y) = (rect.left().round() as i32, rect.top().round() as i32);
     let (w, h) = (rect.width().round() as i32, rect.height().round() as i32);
+    if w <= 0 || h <= 0 {
+        return Vec::new();
+    }
     let r = (radius.round() as i32).clamp(0, w.min(h) / 2);
     let mut rects = vec![[x, y + r, w, h - 2 * r]];
     let mut dy = 0;

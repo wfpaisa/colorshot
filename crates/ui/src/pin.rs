@@ -105,13 +105,14 @@ impl Pin {
             StrokeKind::Inside,
         );
         if response.drag_started_by(egui::PointerButton::Primary) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            crate::frame::start_drag(ui.ctx());
         }
         let mut action = None;
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) || response.double_clicked() {
             action = Some(PinAction::Close);
         }
-        let zoom = rect.width() / self.size.x.max(1.);
+        let logical = self.size / ui.ctx().pixels_per_point();
+        let zoom = rect.width() / logical.x.max(1.);
         // La barra solo con el puntero dentro o con su menú abierto.
         let menu_open = egui::Popup::is_any_open(ui.ctx());
         if ui.rect_contains_pointer(window) || menu_open {
@@ -185,8 +186,8 @@ impl Pin {
         let handle = item(1, "pin-drag", Sense::drag())
             .on_hover_text(t("Drag to move"))
             .on_hover_cursor(CursorIcon::Grab);
-        if handle.drag_started() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        if handle.drag_started_by(egui::PointerButton::Primary) {
+            crate::frame::start_drag(ui.ctx());
         }
         icon(
             &painter,
@@ -250,9 +251,10 @@ impl Pin {
     }
 
     fn menu(&mut self, ui: &mut Ui, action: &mut Option<PinAction>) {
+        let logical = self.size / ui.ctx().pixels_per_point();
         for (label, scale) in MENU_SCALES {
             if ui.button(label).clicked() {
-                *action = Some(PinAction::Resize(scaled(self.size, scale, 4000.)));
+                *action = Some(PinAction::Resize(scaled(logical, scale, 4000.)));
             }
         }
         ui.separator();

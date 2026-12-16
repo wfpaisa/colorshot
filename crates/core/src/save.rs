@@ -97,17 +97,8 @@ pub fn default_dir() -> Result<PathBuf, SaveError> {
         .join("Screenshots"))
 }
 pub fn save_png(image: &image::RgbaImage, dir: impl AsRef<Path>) -> Result<PathBuf, SaveError> {
-    std::fs::create_dir_all(dir.as_ref())?;
-    let path = dir.as_ref().join(
-        chrono::Local::now()
-            .format("SCR-%Y%m%d-%H%M%S.png")
-            .to_string(),
-    );
-    std::fs::write(
-        &path,
-        encode_png(image, image::codecs::png::CompressionType::Default)?,
-    )?;
-    Ok(path)
+    let bytes = encode_png(image, image::codecs::png::CompressionType::Default)?;
+    save_bytes(&bytes, "png", dir)
 }
 /// Guarda según el formato elegido; Auto usa JPEG solo si el PNG pesa más de 1 MB y el
 /// JPEG ocupa menos de la mitad (capturas con fotos).
@@ -128,8 +119,16 @@ pub fn encode(
     let png = encode_png(image, image::codecs::png::CompressionType::Default)?;
     let mut jpeg = Vec::new();
     if format == crate::settings::Format::Auto && png.len() > 1_000_000 {
-        let rgb = image::DynamicImage::ImageRgba8(image.clone()).into_rgb8();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&rgb)?;
+        let mut rgb = Vec::with_capacity((image.width() * image.height() * 3) as usize);
+        for px in image.as_raw().chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode(
+            &rgb,
+            image.width(),
+            image.height(),
+            image::ExtendedColorType::Rgb8,
+        )?;
     }
     Ok(if !jpeg.is_empty() && jpeg.len() * 2 < png.len() {
         (jpeg, "jpg")
@@ -174,29 +173,95 @@ fn encode_png(
 }
 
 pub fn save_bytes(bytes: &[u8], ext: &str, dir: impl AsRef<Path>) -> Result<PathBuf, SaveError> {
-    std::fs::create_dir_all(dir.as_ref())?;
-    let path = dir.as_ref().join(
-        chrono::Local::now()
-            .format(&format!("SCR-%Y%m%d-%H%M%S.{ext}"))
-            .to_string(),
-    );
-    std::fs::write(&path, bytes)?;
-    Ok(path)
+    use std::io::Write as _;
+    let dir = dir.as_ref();
+    std::fs::create_dir_all(dir)?;
+    let stem = chrono::Local::now().format("SCR-%Y%m%d-%H%M%S").to_string();
+    for suffix in 0u32.. {
+        let name = if suffix == 0 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}-{suffix}.{ext}")
+        };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!()
 }
-/// Conserva la zona física para el futuro comando de repetición.
-pub fn save_last_area(rect: crate::capture::Rect) -> Result<(), SaveError> {
+/// Escribe en un archivo temporal del mismo directorio y lo renombra encima de `path`,
+/// para que ningún otro proceso lea el archivo a medias.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = dir.join(format!(".{name}.{pid}.{n}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(error.into());
+                }
+                drop(file);
+                if let Err(error) = std::fs::rename(&temp, path) {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(error.into());
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create temporary file",
+    )
+    .into())
+}
+
+/// Conserva la zona física y el tamaño de referencia para «Repeat Area Capture».
+pub fn save_last_area(rect: crate::capture::Rect, full: (u32, u32)) -> Result<(), SaveError> {
     let dir = dirs::config_dir()
         .ok_or(SaveError::NoConfig)?
         .join("colorshot");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("last-area.ron"), ron::to_string(&rect)?)?;
-    Ok(())
+    write_atomic(
+        &dir.join("last-area.ron"),
+        ron::to_string(&(rect, full))?.as_bytes(),
+    )
 }
 
-/// Última zona confirmada, para «Repeat Area Capture».
-pub fn load_last_area() -> Option<crate::capture::Rect> {
+/// Última zona confirmada y su tamaño de referencia (compatible con archivos previos sin tamaño).
+pub fn load_last_area() -> Option<(crate::capture::Rect, Option<(u32, u32)>)> {
     let path = dirs::config_dir()?.join("colorshot").join("last-area.ron");
-    ron::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    let text = std::fs::read_to_string(path).ok()?;
+    if let Ok((rect, full)) = ron::from_str::<(crate::capture::Rect, (u32, u32))>(&text) {
+        Some((rect, Some(full)))
+    } else {
+        ron::from_str::<crate::capture::Rect>(&text)
+            .ok()
+            .map(|rect| (rect, None))
+    }
 }
 
 #[cfg(test)]
@@ -214,6 +279,16 @@ mod tests {
                 .starts_with("SCR-")
         );
         assert_eq!(image::open(path).unwrap().into_rgba8(), image);
+    }
+
+    #[test]
+    fn save_bytes_never_overwrites_in_same_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = super::save_bytes(b"one", "png", dir.path()).unwrap();
+        let second = super::save_bytes(b"two", "png", dir.path()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first).unwrap(), b"one");
+        assert_eq!(std::fs::read(second).unwrap(), b"two");
     }
 
     #[test]

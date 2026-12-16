@@ -31,11 +31,13 @@ pub fn copy_png(png: &[u8]) -> std::io::Result<()> {
             .into_rgba8();
         return arboard::Clipboard::new()
             .and_then(|mut c| {
-                c.set_image(arboard::ImageData {
-                    width: image.width() as usize,
-                    height: image.height() as usize,
-                    bytes: std::borrow::Cow::Borrowed(image.as_raw()),
-                })
+                c.set()
+                    .wait_until(std::time::Instant::now() + std::time::Duration::from_millis(500))
+                    .image(arboard::ImageData {
+                        width: image.width() as usize,
+                        height: image.height() as usize,
+                        bytes: std::borrow::Cow::Borrowed(image.as_raw()),
+                    })
             })
             .map_err(std::io::Error::other);
     }
@@ -45,14 +47,14 @@ pub fn copy_png(png: &[u8]) -> std::io::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| std::io::Error::other("wl-copy stdin"))?
-        .write_all(png)?;
-    // wl-copy se bifurca y el padre sale enseguida.
-    let status = wait_briefly(&mut child)?;
-    if status.success() {
+    let write_res = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(png),
+        None => Err(std::io::Error::other("wl-copy stdin")),
+    };
+    // Siempre recoge al hijo para no dejar procesos zombi aunque falle la escritura.
+    let status = wait_briefly(&mut child);
+    write_res?;
+    if status?.success() {
         Ok(())
     } else {
         Err(std::io::Error::other("wl-copy failed"))
@@ -67,11 +69,13 @@ pub fn copy_text(text: &str) -> Result<(), arboard::Error> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-        && let Some(mut stdin) = child.stdin.take()
-        && stdin.write_all(text.as_bytes()).is_ok()
     {
-        drop(stdin);
-        if wait_briefly(&mut child).is_ok_and(|s| s.success()) {
+        let wrote = child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+        let ok = wait_briefly(&mut child).is_ok_and(|s| s.success());
+        if wrote && ok {
             return Ok(());
         }
     }

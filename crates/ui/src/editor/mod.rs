@@ -72,6 +72,15 @@ pub fn window_size(image: egui::Vec2, max: egui::Vec2) -> egui::Vec2 {
         .max(MIN_WINDOW)
         .round()
 }
+// Texto en edición: esquina en píxeles de imagen, contenido y, si se reabrió uno existente,
+// su posición y copia original para restaurarlo con `Esc` y deshacer en un solo paso.
+pub(super) struct TextEditState {
+    pub(super) at: egui::Pos2,
+    pub(super) text: String,
+    pub(super) original: Option<(usize, Shape)>,
+    pub(super) focus: bool,
+}
+
 pub struct Editor {
     pub doc: Document,
     pub tool: Tool,
@@ -87,9 +96,9 @@ pub struct Editor {
     fitted: bool,
     notice: Option<(String, Instant)>,
     // Texto en edición: esquina en píxeles de imagen y contenido.
-    text_edit: Option<(egui::Pos2, String)>,
-    // Bloques del pixelado por zona, para no recalcularlos en cada cuadro.
-    blur_cache: std::collections::HashMap<[u32; 4], Vec<(egui::Rect, Color32)>>,
+    text_edit: Option<TextEditState>,
+    // Color promedio por celda `(bx, by)` de la rejilla `BLUR_BLOCK`, acotado al tamaño de la imagen.
+    blur_cache: std::collections::HashMap<(u32, u32), Color32>,
     // Revisión de la imagen para la que valen la textura y la caché.
     revision: u64,
     /// Figura seleccionada: se mueve, se redimensiona, cambia de estilo o se borra.
@@ -287,15 +296,19 @@ impl Editor {
     pub fn ui_in(&mut self, ui: &mut egui::Ui, bar: egui::Rect) -> Option<EditorAction> {
         let mut action = None;
         let ctx = ui.ctx().clone();
-        if self
-            .notice
-            .as_ref()
-            .is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(2))
-        {
-            self.notice = None;
-        }
-        if self.notice.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        if let Some((_, since)) = &self.notice {
+            let left = 2. - since.elapsed().as_secs_f32();
+            if left <= 0. {
+                self.notice = None;
+            } else {
+                // Solo hace falta repintar a 60 FPS durante el desvanecimiento final (0,3 s).
+                let delay = if left > 0.3 {
+                    Duration::from_secs_f32(left - 0.3)
+                } else {
+                    Duration::from_millis(16)
+                };
+                ctx.request_repaint_after(delay);
+            }
         }
         // Tab copia el color bajo el puntero y ⇧Tab el más oscuro de alrededor (el del texto).
         let tab = ctx.input(|i| {
@@ -332,6 +345,7 @@ impl Editor {
                 self.doc.crop(zone);
             }
             // Con una zona marcada, A, ⇧+] y Supr actúan sobre ella y no cambian de herramienta.
+            let mut deleted_zone = false;
             let zone_keys = self.crop.is_some() && !i.modifiers.ctrl && !i.modifiers.command;
             if zone_keys {
                 if i.key_pressed(Key::A) {
@@ -342,6 +356,7 @@ impl Editor {
                 }
                 if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
                     self.erase_zone();
+                    deleted_zone = true;
                 }
                 // C copia el color medio de la zona.
                 if i.key_pressed(Key::C)
@@ -351,12 +366,12 @@ impl Editor {
                 }
             }
             if let Some(index) = self.selected.filter(|i| *i < self.doc.shapes.len()) {
-                if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
+                if !deleted_zone && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
                     let before = self.doc.shapes.clone();
                     self.doc.shapes.remove(index);
                     self.doc.record(before);
                     self.selected = None;
-                } else {
+                } else if !deleted_zone {
                     // Flechas: 1 px, con Shift 10 px.
                     let step = if i.modifiers.shift { 10. } else { 1. };
                     let mut d = Vec2::ZERO;

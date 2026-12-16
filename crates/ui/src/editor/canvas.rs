@@ -148,12 +148,10 @@ impl Editor {
         let at = ctx.pointer_hover_pos().map(to_image);
         let tolerance = 6. / zoom;
         if response.hovered() {
-            let over = at.and_then(|at| self.grab_at(at, tolerance));
+            let over = at.and_then(|at| self.hit_at(at, tolerance));
             ctx.set_cursor_icon(match over {
-                Some(Grab {
-                    handle: Some(_), ..
-                }) => egui::CursorIcon::Crosshair,
-                Some(_) => egui::CursorIcon::Move,
+                Some((_, Some(_))) => egui::CursorIcon::Crosshair,
+                Some((_, None)) => egui::CursorIcon::Move,
                 None if self.tool == Tool::Select => egui::CursorIcon::Default,
                 None => egui::CursorIcon::Crosshair,
             });
@@ -188,7 +186,12 @@ impl Editor {
             self.selected = None;
             if self.tool == Tool::Text {
                 self.commit_text();
-                self.text_edit = Some((p, String::new()));
+                self.text_edit = Some(super::TextEditState {
+                    at: p,
+                    text: String::new(),
+                    original: None,
+                    focus: true,
+                });
             } else if self.tool == Tool::Counter {
                 self.doc.push(Shape::Counter {
                     at: p,
@@ -243,8 +246,9 @@ impl Editor {
             if let Some(at) = ctx.pointer_latest_pos().map(to_image) {
                 let d = at - grab.last;
                 grab.last = at;
-                let apply = |shape: &mut Shape| match grab.handle {
-                    Some(handle) => edit::set_handle(shape, handle, at),
+                let mut handle = grab.handle;
+                let mut apply = |shape: &mut Shape| match &mut handle {
+                    Some(h) => *h = edit::set_handle(shape, *h, at),
                     None => edit::translate(shape, d),
                 };
                 match grab.target {
@@ -264,6 +268,7 @@ impl Editor {
                         }
                     }
                 }
+                grab.handle = handle;
             }
             if ctx.input(|i| i.pointer.primary_released()) {
                 if self.doc.shapes != grab.before {
@@ -273,43 +278,48 @@ impl Editor {
                 self.grab = Some(grab);
             }
         }
-        // Doble clic en un texto lo vuelve a abrir para escribir.
+        // Doble clic en un texto lo vuelve a abrir para escribir sin crear un paso extra de
+        // Undo ni perder el original si el usuario cancela con Esc.
         if response.double_clicked()
             && let Some(index) = self.selected
-            && let Some(Shape::Text { at, text, style }) = self.doc.shapes.get(index).cloned()
+            && matches!(self.doc.shapes.get(index), Some(Shape::Text { .. }))
         {
-            let before = self.doc.shapes.clone();
-            self.doc.shapes.remove(index);
-            self.doc.record(before);
-            self.selected = None;
-            self.style = style;
-            self.text_edit = Some((at, text));
+            let shape = self.doc.shapes.remove(index);
+            if let Shape::Text { at, text, style } = &shape {
+                self.selected = None;
+                self.style = *style;
+                self.text_edit = Some(super::TextEditState {
+                    at: *at,
+                    text: text.clone(),
+                    original: Some((index, shape)),
+                    focus: true,
+                });
+            }
         }
         let outer = painter.clone();
         let painter = painter.with_clip_rect(rect.intersect(image_rect));
-        let shapes: Vec<Shape> = self
-            .doc
-            .shapes
-            .iter()
-            .chain(self.drawing.iter())
-            .cloned()
-            .collect();
-        for shape in model::paint_order(&shapes).into_iter().map(|i| &shapes[i]) {
-            if let Shape::Blur {
-                rect: zone,
-                erase: false,
-            } = shape
-            {
-                self.paint_blur(&painter, *zone, image_rect.min);
+        // Primera pasada: blurs y erases (igual que `model::paint_order`) sin clonar `shapes`.
+        let n = self.doc.shapes.len();
+        for i in 0..n {
+            if let Shape::Blur { rect: zone, erase } = self.doc.shapes[i] {
+                if erase {
+                    let color = model::border_color(&self.doc.image, zone);
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            image_rect.min + zone.min.to_vec2() * self.zoom,
+                            image_rect.min + zone.max.to_vec2() * self.zoom,
+                        ),
+                        0.,
+                        color,
+                    );
+                } else {
+                    self.paint_blur(&painter, zone, image_rect.min);
+                }
             }
-            paint_shape(&painter, shape, image_rect, self.zoom);
-            if let Shape::Blur {
-                rect: zone,
-                erase: true,
-            } = shape
-            {
-                // Como al exportar: el color medio del borde de la zona.
-                let color = model::border_color(&self.doc.image, *zone);
+        }
+        if let Some(Shape::Blur { rect: zone, erase }) = self.drawing {
+            if erase {
+                let color = model::border_color(&self.doc.image, zone);
                 painter.rect_filled(
                     Rect::from_min_max(
                         image_rect.min + zone.min.to_vec2() * self.zoom,
@@ -318,6 +328,14 @@ impl Editor {
                     0.,
                     color,
                 );
+            } else {
+                self.paint_blur(&painter, zone, image_rect.min);
+            }
+        }
+        // Segunda pasada: resto de figuras por encima de los blurs.
+        for shape in self.doc.shapes.iter().chain(self.drawing.iter()) {
+            if !matches!(shape, Shape::Blur { .. }) {
+                paint_shape(&painter, shape, image_rect, self.zoom);
             }
         }
         let screen = |p: Pos2| image_rect.min + p.to_vec2() * zoom;
@@ -401,17 +419,8 @@ impl Editor {
             }
         }
     }
-    /// Qué se agarraría en `at`: tiradores del recorte o de la figura seleccionada, el
-    /// recorte entero o la figura más alta bajo el puntero.
-    fn grab_at(&self, at: Pos2, tolerance: f32) -> Option<Grab> {
-        let grab = |target, handle| {
-            Some(Grab {
-                target,
-                handle,
-                last: at,
-                before: self.doc.shapes.clone(),
-            })
-        };
+    /// Qué se agarraría en `at` sin clonar figuras (para cursor y arrastre).
+    fn hit_at(&self, at: Pos2, tolerance: f32) -> Option<(Target, Option<usize>)> {
         let near = |handles: Vec<Pos2>| {
             handles
                 .iter()
@@ -422,20 +431,20 @@ impl Editor {
                 rect: zone,
                 oval: false,
             })) {
-                return grab(Target::Crop, Some(handle));
+                return Some((Target::Crop, Some(handle)));
             }
             if zone.contains(at) {
-                return grab(Target::Crop, None);
+                return Some((Target::Crop, None));
             }
         }
         if let Some(index) = self.selected
             && let Some(shape) = self.doc.shapes.get(index)
         {
             if let Some(handle) = near(edit::handles(shape)) {
-                return grab(Target::Shape(index), Some(handle));
+                return Some((Target::Shape(index), Some(handle)));
             }
             if edit::hit(shape, at, tolerance) {
-                return grab(Target::Shape(index), None);
+                return Some((Target::Shape(index), None));
             }
         }
         // Con el recorte se dibuja siempre una zona nueva.
@@ -445,48 +454,72 @@ impl Editor {
         let index = model::paint_order(&self.doc.shapes)
             .into_iter()
             .rfind(|&i| edit::hit(&self.doc.shapes[i], at, tolerance))?;
-        grab(Target::Shape(index), None)
+        Some((Target::Shape(index), None))
+    }
+    fn grab_at(&self, at: Pos2, tolerance: f32) -> Option<Grab> {
+        let (target, handle) = self.hit_at(at, tolerance)?;
+        Some(Grab {
+            target,
+            handle,
+            last: at,
+            before: self.doc.shapes.clone(),
+        })
     }
     /// Arrastrar en vacío marca una zona de recorte: Crop y Select.
     pub(super) fn crops(&self) -> bool {
         matches!(self.tool, Tool::Crop | Tool::Select)
     }
     fn paint_blur(&mut self, painter: &egui::Painter, zone: Rect, origin: Pos2) {
-        let key = [zone.min.x, zone.min.y, zone.max.x, zone.max.y].map(f32::to_bits);
         let image = &self.doc.image;
-        let blocks = self
-            .blur_cache
-            .entry(key)
-            .or_insert_with(|| model::block_colors(image, zone));
-        for (block, color) in blocks.iter() {
-            painter.rect_filled(
-                Rect::from_min_max(
-                    origin + block.min.to_vec2() * self.zoom,
-                    origin + block.max.to_vec2() * self.zoom,
-                ),
-                0.,
-                *color,
-            );
+        let b = model::BLUR_BLOCK;
+        let x0 = (zone.left().max(0.) as u32 / b) * b;
+        let y0 = (zone.top().max(0.) as u32 / b) * b;
+        let x1 = (zone.right().max(0.).ceil() as u32).min(image.width());
+        let y1 = (zone.bottom().max(0.).ceil() as u32).min(image.height());
+        for by in (y0..y1).step_by(b as usize) {
+            for bx in (x0..x1).step_by(b as usize) {
+                let color = *self
+                    .blur_cache
+                    .entry((bx, by))
+                    .or_insert_with(|| model::block_color(image, bx, by));
+                let w = (bx + b).min(image.width()) - bx;
+                let h = (by + b).min(image.height()) - by;
+                let block = Rect::from_min_size(
+                    egui::pos2(bx as f32, by as f32),
+                    egui::vec2(w as f32, h as f32),
+                )
+                .intersect(zone);
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        origin + block.min.to_vec2() * self.zoom,
+                        origin + block.max.to_vec2() * self.zoom,
+                    ),
+                    0.,
+                    color,
+                );
+            }
         }
     }
     // Cuadro de texto en el sitio: Enter confirma, Shift+Enter salta de línea, Esc cancela.
     fn text_box(&mut self, ui: &mut egui::Ui, image_rect: Rect) {
-        let Some((at, mut text)) = self.text_edit.take() else {
+        let Some(mut edit) = self.text_edit.take() else {
             return;
         };
         let size = model::text_size(self.style) * self.zoom;
-        let pos = image_rect.min + at.to_vec2() * self.zoom;
+        let pos = image_rect.min + edit.at.to_vec2() * self.zoom;
         let id = egui::Id::new("editor-text");
-        let width = (model::text_width(&text, model::text_size(self.style)) * self.zoom)
+        let width = (model::text_width(&edit.text, model::text_size(self.style)) * self.zoom)
             .max(size * 4.)
             + size;
-        let mut keep = true;
+        // Consumir Enter sin Shift antes de TextEdit evita insertar un `\n` en mitad del texto.
+        let escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        let confirm = !escape && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
         egui::Area::new(id.with("area"))
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 let response = ui.add(
-                    egui::TextEdit::multiline(&mut text)
+                    egui::TextEdit::multiline(&mut edit.text)
                         .id(id)
                         .font(egui::FontId::proportional(size))
                         .text_color(self.style.color)
@@ -495,45 +528,57 @@ impl Editor {
                         .desired_width(width)
                         .hint_text(t("Text")),
                 );
-                response.request_focus();
+                if std::mem::take(&mut edit.focus) {
+                    response.request_focus();
+                }
                 ui.painter().rect_stroke(
                     response.rect.expand(2.),
                     2.,
                     Stroke::new(1., Tokens::SELECTION),
                     egui::StrokeKind::Outside,
                 );
-                let (enter, shift, escape) = ui.input(|i| {
-                    (
-                        i.key_pressed(Key::Enter),
-                        i.modifiers.shift,
-                        i.key_pressed(Key::Escape),
-                    )
-                });
-                if escape {
-                    keep = false;
-                    text.clear();
-                } else if enter && !shift {
-                    // El salto que insertó el Enter no forma parte del texto.
-                    if text.ends_with('\n') {
-                        text.pop();
-                    }
-                    keep = false;
-                }
             });
-        self.text_edit = Some((at, text));
-        if !keep {
+        if escape {
+            if let Some((index, original)) = edit.original {
+                let at = index.min(self.doc.shapes.len());
+                self.doc.shapes.insert(at, original);
+                self.selected = Some(at);
+            }
+            return;
+        }
+        self.text_edit = Some(edit);
+        if confirm {
             self.commit_text();
         }
     }
     pub(super) fn commit_text(&mut self) {
-        if let Some((at, text)) = self.text_edit.take()
-            && !text.trim().is_empty()
-        {
-            self.doc.push(Shape::Text {
-                at,
-                text,
-                style: self.style,
-            });
+        let Some(edit) = self.text_edit.take() else {
+            return;
+        };
+        let replacement = (!edit.text.trim().is_empty()).then_some(Shape::Text {
+            at: edit.at,
+            text: edit.text,
+            style: self.style,
+        });
+        match (edit.original, replacement) {
+            (Some((index, original)), Some(shape)) => {
+                let at = index.min(self.doc.shapes.len());
+                let mut before = self.doc.shapes.clone();
+                before.insert(at, original);
+                self.doc.shapes.insert(at, shape);
+                if self.doc.shapes != before {
+                    self.doc.record(before);
+                }
+                self.selected = Some(at);
+            }
+            (Some((index, original)), None) => {
+                let at = index.min(self.doc.shapes.len());
+                let mut before = self.doc.shapes.clone();
+                before.insert(at, original);
+                self.doc.record(before);
+            }
+            (None, Some(shape)) => self.doc.push(shape),
+            (None, None) => {}
         }
     }
     fn make_shape(&self, from: Pos2, to: Pos2) -> Shape {
@@ -654,14 +699,41 @@ fn paint_shape(painter: &egui::Painter, shape: &Shape, image_rect: Rect, zoom: f
         match primitive {
             Primitive::Path(points, style) => {
                 let radius = style.width * zoom / 2.;
-                for p in &points {
-                    painter.circle_filled(screen(*p), radius, style.color);
-                }
-                if points.len() > 1 {
-                    painter.add(egui::Shape::line(
-                        points.into_iter().map(screen).collect(),
-                        Stroke::new(style.width * zoom, style.color),
-                    ));
+                let screen_pts: Vec<Pos2> = points.into_iter().map(screen).collect();
+                match screen_pts.as_slice() {
+                    [] => {}
+                    [p] => {
+                        painter.circle_filled(*p, radius, style.color);
+                    }
+                    pts => {
+                        // Solo pinta tapas en extremos abiertos y vértices con giro marcado,
+                        // evitando miles de círculos en óvalos y trazos suaves.
+                        let closed = pts.len() > 2 && pts.first() == pts.last();
+                        if !closed {
+                            painter.circle_filled(pts[0], radius, style.color);
+                            painter.circle_filled(pts[pts.len() - 1], radius, style.color);
+                        }
+                        if radius >= 1.5 {
+                            for w in pts.windows(3) {
+                                let a = (w[1] - w[0]).normalized();
+                                let b = (w[2] - w[1]).normalized();
+                                if a.dot(b) < 0.7 {
+                                    painter.circle_filled(w[1], radius, style.color);
+                                }
+                            }
+                            if closed {
+                                let a = (pts[0] - pts[pts.len() - 2]).normalized();
+                                let b = (pts[1] - pts[0]).normalized();
+                                if a.dot(b) < 0.7 {
+                                    painter.circle_filled(pts[0], radius, style.color);
+                                }
+                            }
+                        }
+                        painter.add(egui::Shape::line(
+                            screen_pts,
+                            Stroke::new(style.width * zoom, style.color),
+                        ));
+                    }
                 }
             }
             Primitive::Dot(at, radius, color) => {

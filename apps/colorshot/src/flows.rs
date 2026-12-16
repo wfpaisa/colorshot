@@ -79,7 +79,7 @@ fn area(runtime: &Runtime) -> anyhow::Result<()> {
     if let Some((image, from)) = select(runtime)? {
         if editor {
             windows::spawn("edit", &image, None)?;
-            remember(&image);
+            remember(&image, None);
             return Ok(());
         }
         deliver(image, Some(from), warm)?;
@@ -88,8 +88,12 @@ fn area(runtime: &Runtime) -> anyhow::Result<()> {
 }
 
 /// Miniatura lanzada (desde otro hilo) antes de capturar: crea su ventana mientras se elige
-/// la zona y recibe la captura por stdin (ver `windows::run_preview`). Si no llega, se cierra al soltarla.
-pub struct Warm(Option<std::thread::JoinHandle<Option<std::process::Child>>>);
+/// la zona y recibe la captura por stdin (ver `windows::run_preview`). Si se cancela antes de
+/// `WARM_DELAY`, no llega a lanzar el proceso.
+pub struct Warm {
+    handle: Option<std::thread::JoinHandle<Option<std::process::Child>>>,
+    cancel: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
 
 // Lo que espera la miniatura para arrancar: así no compite con el selector por la GPU
 // mientras este crea su ventana, y aun así está lista antes de soltar la zona.
@@ -97,17 +101,32 @@ const WARM_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
 impl Warm {
     fn none() -> Self {
-        Self(None)
+        Self {
+            handle: None,
+            cancel: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+        }
     }
 
     fn start() -> Self {
         if !Settings::load().show_after_capture {
             return Self::none();
         }
-        Self(Some(std::thread::spawn(|| {
-            std::thread::sleep(WARM_DELAY);
+        let cancel = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let signal = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            let (lock, cvar) = &*signal;
+            let guard = lock.lock().ok()?;
+            let (cancelled, _) = cvar.wait_timeout_while(guard, WARM_DELAY, |c| !*c).ok()?;
+            if *cancelled {
+                return None;
+            }
+            drop(cancelled);
             Self::spawn()
-        })))
+        });
+        Self {
+            handle: Some(handle),
+            cancel,
+        }
     }
 
     fn spawn() -> Option<std::process::Child> {
@@ -130,7 +149,7 @@ impl Warm {
         copied: bool,
     ) -> anyhow::Result<()> {
         let mut child = self
-            .0
+            .handle
             .take()
             .and_then(|warm| warm.join().ok().flatten())
             .or_else(Self::spawn)
@@ -143,7 +162,15 @@ impl Warm {
 
 impl Drop for Warm {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take().and_then(|warm| warm.join().ok().flatten()) {
+        if let Ok(mut cancelled) = self.cancel.0.lock() {
+            *cancelled = true;
+            self.cancel.1.notify_one();
+        }
+        if let Some(mut child) = self
+            .handle
+            .take()
+            .and_then(|warm| warm.join().ok().flatten())
+        {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -165,7 +192,24 @@ fn screens(runtime: &Runtime) -> Vec<monitors::Monitor> {
 
 /// Se marca la zona sobre el escritorio vivo y se captura al soltar; `None` si se cancela.
 fn select(runtime: &Runtime) -> anyhow::Result<Option<windows::Shot>> {
-    log::info!("area: start at {:?}", windows::since_start());
+    match runtime.block_on(capture::select_area()) {
+        Ok(None) => return Ok(None),
+        Ok(Some((capture, area, stage))) => {
+            let image = capture.image;
+            let scale = image.width() as f64 / area.w as f64;
+            let px = |v: u32| (v as f64 * scale).round() as u32;
+            let full = (px(stage.0), px(stage.1));
+            let rect = Rect {
+                x: px(area.x),
+                y: px(area.y),
+                w: image.width(),
+                h: image.height(),
+            };
+            save::save_last_area(rect, full)?;
+            return Ok(Some((image, (rect, full))));
+        }
+        Err(error) => log::info!("Native selection unavailable ({error:#}), using egui"),
+    }
     let screens = screens(runtime);
     log::info!("area: monitors at {:?}", windows::since_start());
     let selectors = (0..screens.len().max(1))
@@ -178,7 +222,7 @@ fn select(runtime: &Runtime) -> anyhow::Result<Option<windows::Shot>> {
         return Ok(None);
     };
     log::info!("area: selected and captured in {:?}", started.elapsed());
-    save::save_last_area(from.0)?;
+    save::save_last_area(from.0, from.1)?;
     Ok(Some((image, from)))
 }
 
@@ -238,12 +282,18 @@ fn zone(
     let screen = *layout.get(monitor).context("monitor outside the layout")?;
     let rect = to_capture(rect, size, screen);
     let (ox, oy) = (px(x - min_x), px(y - min_y));
-    let image = capture.crop(Rect {
+    let crop = Rect {
         x: rect.x.saturating_sub(ox),
         y: rect.y.saturating_sub(oy),
         w: rect.w,
         h: rect.h,
-    });
+    };
+    let (cw, ch) = capture.image.dimensions();
+    let image = if crop.x == 0 && crop.y == 0 && crop.w == cw && crop.h == ch {
+        capture.image
+    } else {
+        capture.crop(crop)
+    };
     Ok((image, (rect, full)))
 }
 
@@ -293,6 +343,35 @@ fn to_capture(r: Rect, size: (u32, u32), screen: Rect) -> Rect {
 
 /// Cuentagotas sobre una captura congelada: copia el color en el formato del editor.
 fn pick_color(runtime: &Runtime) -> anyhow::Result<()> {
+    let rgb = match runtime.block_on(capture::pick_color()) {
+        Ok((kept, selected)) => {
+            for color in kept {
+                if let Some(rgb) = palettes::parse_hex(&color) {
+                    keep_color(rgb);
+                }
+            }
+            palettes::parse_hex(&selected)
+        }
+        Err(error) => {
+            log::info!("Native color picker unavailable ({error:#}), using egui");
+            pick_color_egui(runtime)?
+        }
+    };
+    if let Some(rgb) = rgb {
+        let text = colorshot_ui::editor::color_text(rgb);
+        clipboard::copy_text(&text)?;
+        // A «Picked colors» de la ventana de paletas; por la salida, para quien lo lanzó.
+        save_picked(rgb);
+        println!("#{}", palettes::hex(rgb));
+        let _ = std::process::Command::new("notify-send")
+            .args(["--app-name=colorshot", t("Color copied"), &text])
+            .spawn()
+            .and_then(|mut child| child.wait());
+    }
+    Ok(())
+}
+
+fn pick_color_egui(runtime: &Runtime) -> anyhow::Result<Option<palettes::Rgb>> {
     let screens = screens(runtime);
     let (selectors, freeze) = if std::env::var_os("DISPLAY").is_some() {
         let selectors = (0..screens.len().max(1))
@@ -312,17 +391,9 @@ fn pick_color(runtime: &Runtime) -> anyhow::Result<()> {
     if let Some((_, SelectorResult::Color(rgb), _)) =
         windows::run_selector_freeze(selectors, &screens, None, freeze)?
     {
-        let text = colorshot_ui::editor::color_text(rgb);
-        clipboard::copy_text(&text)?;
-        // A «Picked colors» de la ventana de paletas; por la salida, para quien lo lanzó.
-        save_picked(rgb);
-        println!("#{}", palettes::hex(rgb));
-        let _ = std::process::Command::new("notify-send")
-            .args(["--app-name=colorshot", t("Color copied"), &text])
-            .spawn()
-            .and_then(|mut child| child.wait());
+        return Ok(Some(rgb));
     }
-    Ok(())
+    Ok(None)
 }
 
 fn freeze_colors(
@@ -330,14 +401,26 @@ fn freeze_colors(
     screens: &[monitors::Monitor],
 ) -> anyhow::Result<Vec<image::RgbaImage>> {
     if !screens.is_empty() {
-        let images: anyhow::Result<Vec<_>> = screens
-            .iter()
-            .enumerate()
-            .map(|(index, monitor)| {
-                let (w, h) = (monitor.width, monitor.height);
-                zone(runtime, screens, index, Rect { x: 0, y: 0, w, h }, (w, h)).map(|shot| shot.0)
-            })
-            .collect();
+        let images: anyhow::Result<Vec<_>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = screens
+                .iter()
+                .enumerate()
+                .map(|(index, monitor)| {
+                    let (w, h) = (monitor.width, monitor.height);
+                    scope.spawn(move || {
+                        zone(runtime, screens, index, Rect { x: 0, y: 0, w, h }, (w, h))
+                            .map(|shot| shot.0)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("color capture thread panicked")))
+                })
+                .collect()
+        });
         match images {
             Ok(images) => return Ok(images),
             Err(error) => log::info!("Color capture unavailable ({error:#}); using the portal"),
@@ -358,9 +441,7 @@ fn portal_colors(
 }
 
 fn save_picked(rgb: palettes::Rgb) {
-    let mut store = palettes::Palettes::load();
-    store.add_picked(rgb);
-    if let Err(error) = store.save() {
+    if let Err(error) = palettes::Palettes::update(|store| store.add_picked(rgb)) {
         log::warn!("Could not save the picked color: {error}");
     }
 }
@@ -483,16 +564,32 @@ fn full(runtime: &Runtime, mode: ScreenCapture) -> anyhow::Result<()> {
 }
 
 fn repeat(runtime: &Runtime) -> anyhow::Result<()> {
-    let rect: Rect = save::load_last_area().context(t("Capture an area first"))?;
+    let (rect, saved_full) = save::load_last_area().context(t("Capture an area first"))?;
     let warm = Warm::start();
     let capture = runtime.block_on(capture::capture_full())?;
+    let actual_full = capture.image.dimensions();
+    // Si la captura original vino de un monitor con distinta escala a la del portal completo,
+    // reescala la zona al espacio de `capture_full`.
+    let rect = match saved_full {
+        Some(from_full) if from_full != actual_full && from_full.0 > 0 && from_full.1 > 0 => {
+            let sx = actual_full.0 as f64 / from_full.0 as f64;
+            let sy = actual_full.1 as f64 / from_full.1 as f64;
+            Rect {
+                x: (rect.x as f64 * sx).round().max(0.) as u32,
+                y: (rect.y as f64 * sy).round().max(0.) as u32,
+                w: (rect.w as f64 * sx).round().max(1.) as u32,
+                h: (rect.h as f64 * sy).round().max(1.) as u32,
+            }
+        }
+        _ => rect,
+    };
     let image = capture.crop(rect);
     anyhow::ensure!(
         image.width() > 0 && image.height() > 0,
         "{}",
         t("The selected area is empty")
     );
-    deliver(image, Some((rect, capture.image.dimensions())), warm)
+    deliver(image, Some((rect, actual_full)), warm)
 }
 
 /// Guarda, copia y muestra la miniatura según las preferencias; desde ella se puede editar.
@@ -500,49 +597,77 @@ fn repeat(runtime: &Runtime) -> anyhow::Result<()> {
 /// Con miniatura, todo pasa a su proceso (`warm`, ya arrancado si se pudo): recibe los píxeles
 /// en crudo y guarda mientras se muestra; aquí solo se copia, con un PNG rápido.
 fn deliver(image: image::RgbaImage, from: Option<From>, warm: Warm) -> anyhow::Result<()> {
-    hand_over(&image, from, warm)?;
-    remember(&image);
+    let png = hand_over(&image, from, warm)?;
+    remember(&image, png.as_deref());
     Ok(())
 }
 
 /// Copia de la última captura para «Editar último»; se hace después de entregarla para no
-/// retrasar la miniatura.
-fn remember(image: &image::RgbaImage) {
-    if let Err(error) = save::encode_fast(image).and_then(|png| save::remember_last(&png)) {
+/// retrasar la miniatura y reutiliza el PNG si ya se codificó.
+fn remember(image: &image::RgbaImage, png: Option<&[u8]>) {
+    let result = match png {
+        Some(bytes) => save::remember_last(bytes),
+        None => save::encode_fast(image).and_then(|bytes| save::remember_last(&bytes)),
+    };
+    if let Err(error) = result {
         log::warn!("Could not keep the last capture: {error}");
     }
 }
 
-fn hand_over(image: &image::RgbaImage, from: Option<From>, warm: Warm) -> anyhow::Result<()> {
+fn hand_over(
+    image: &image::RgbaImage,
+    from: Option<From>,
+    warm: Warm,
+) -> anyhow::Result<Option<Vec<u8>>> {
     let settings = Settings::load();
     if !settings.show_after_capture {
+        let mut png = None;
         if settings.save_after_capture {
-            let path = save::save_with(image, settings.save_dir()?, settings.format)?;
+            let (bytes, ext) = save::encode(image, settings.format)?;
+            let path = save::save_bytes(&bytes, ext, settings.save_dir()?)?;
             println!("{}", path.display());
+            if ext == "png" {
+                png = Some(bytes);
+            }
         }
         if settings.copy_after_capture {
-            clipboard::copy_image(image)?;
+            let bytes = match &png {
+                Some(bytes) => bytes.as_slice(),
+                None => png.insert(save::encode_fast(image)?).as_slice(),
+            };
+            clipboard::copy_png(bytes)?;
         }
-        return Ok(());
+        return Ok(png);
     }
     let started = std::time::Instant::now();
     // Se copia aquí, antes de que aparezca la miniatura: en GNOME wl-copy necesita el foco y
     // una ventana nueva se lo quita (queda esperando con «wl-clipboard is ready»).
-    let copied = settings.copy_after_capture
-        && match save::encode_fast(image)
-            .map_err(anyhow::Error::from)
-            .and_then(|png| Ok(clipboard::copy_png(&png)?))
-        {
-            Ok(()) => true,
+    let mut png = None;
+    let copied = if settings.copy_after_capture {
+        match save::encode_fast(image) {
+            Ok(bytes) => match clipboard::copy_png(&bytes) {
+                Ok(()) => {
+                    png = Some(bytes);
+                    true
+                }
+                Err(error) => {
+                    log::warn!("Could not copy capture: {error}");
+                    png = Some(bytes);
+                    false
+                }
+            },
             Err(error) => {
                 log::warn!("Could not copy capture: {error}");
                 false
             }
-        };
+        }
+    } else {
+        false
+    };
     log::info!("deliver: copied in {:?}", started.elapsed());
     warm.send(image, from, copied)?;
     log::info!("deliver: sent in {:?}", started.elapsed());
-    Ok(())
+    Ok(png)
 }
 
 /// PNG rápido en el directorio de la sesión, para pasarle la imagen a otro proceso.

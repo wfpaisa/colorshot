@@ -266,9 +266,12 @@ pub(super) fn primitives(shape: &Shape) -> Vec<Primitive> {
             }
         }
         Shape::Oval { rect, style } => {
-            let count = (rect.width().max(rect.height()) * std::f32::consts::PI)
+            // Con ~π·√(2R) segmentos la flecha de cuerda queda por debajo de 0,25 px sin generar
+            // miles de vértices en capturas 4K.
+            let radius = rect.width().max(rect.height()) / 2.;
+            let count = (std::f32::consts::PI * (2. * radius).sqrt())
                 .ceil()
-                .clamp(32., 8192.) as usize;
+                .clamp(32., 256.) as usize;
             let points = (0..=count)
                 .map(|i| {
                     let a = i as f32 / count as f32 * std::f32::consts::TAU;
@@ -438,10 +441,11 @@ struct Coverage {
 }
 impl Coverage {
     fn new(image: &RgbaImage, area: Rect) -> Self {
-        let x = (area.left().floor() as i64).max(0);
-        let y = (area.top().floor() as i64).max(0);
-        let right = (area.right().ceil() as i64).clamp(x, image.width() as i64);
-        let bottom = (area.bottom().ceil() as i64).clamp(y, image.height() as i64);
+        let (iw, ih) = (image.width() as i64, image.height() as i64);
+        let x = (area.left().floor() as i64).clamp(0, iw);
+        let y = (area.top().floor() as i64).clamp(0, ih);
+        let right = (area.right().ceil() as i64).clamp(x, iw);
+        let bottom = (area.bottom().ceil() as i64).clamp(y, ih);
         let (w, h) = ((right - x) as usize, (bottom - y) as usize);
         Self {
             x,
@@ -686,6 +690,26 @@ fn draw_text(image: &mut RgbaImage, at: Pos2, text: &str, size: f32, color: Colo
         }
     }
 }
+/// Color promedio del bloque de `BLUR_BLOCK` px que empieza en `(bx, by)`.
+pub fn block_color(image: &RgbaImage, bx: u32, by: u32) -> Color32 {
+    let b = BLUR_BLOCK;
+    let (w, h) = (
+        (bx + b).min(image.width()).saturating_sub(bx),
+        (by + b).min(image.height()).saturating_sub(by),
+    );
+    let mut sum = [0u64; 3];
+    for y in by..by + h {
+        for x in bx..bx + w {
+            let p = image.get_pixel(x, y);
+            for c in 0..3 {
+                sum[c] += p[c] as u64;
+            }
+        }
+    }
+    let n = (w * h).max(1) as u64;
+    Color32::from_rgb((sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8)
+}
+
 /// Promedio de cada bloque de `BLUR_BLOCK` px alineado a la imagen, recortado a `rect`.
 pub fn block_colors(image: &RgbaImage, rect: Rect) -> Vec<(Rect, Color32)> {
     let b = BLUR_BLOCK;
@@ -700,25 +724,12 @@ pub fn block_colors(image: &RgbaImage, rect: Rect) -> Vec<(Rect, Color32)> {
                 (bx + b).min(image.width()) - bx,
                 (by + b).min(image.height()) - by,
             );
-            let mut sum = [0u64; 3];
-            for y in by..by + h {
-                for x in bx..bx + w {
-                    let p = image.get_pixel(x, y);
-                    for c in 0..3 {
-                        sum[c] += p[c] as u64;
-                    }
-                }
-            }
-            let n = (w * h).max(1) as u64;
             let block = Rect::from_min_size(
                 egui::pos2(bx as f32, by as f32),
                 egui::vec2(w as f32, h as f32),
             )
             .intersect(rect);
-            blocks.push((
-                block,
-                Color32::from_rgb((sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8),
-            ));
+            blocks.push((block, block_color(image, bx, by)));
         }
     }
     blocks
@@ -922,5 +933,20 @@ mod tests {
         let out = render(&doc);
         assert!(out.pixels().any(|p| p.0[0] < 100));
         assert!(text_width("HI", 24.) > 10.);
+    }
+    #[test]
+    fn out_of_bounds_shapes_do_not_panic() {
+        let mut doc = Document::new(RgbaImage::from_pixel(10, 10, Rgba([255; 4])));
+        doc.push(Shape::Rect {
+            rect: Rect::from_min_max(Pos2::new(50., 50.), Pos2::new(80., 80.)),
+            style: Style::default(),
+        });
+        doc.push(Shape::Line {
+            from: Pos2::new(-50., -50.),
+            to: Pos2::new(-20., -20.),
+            style: Style::default(),
+        });
+        let out = render(&doc);
+        assert_eq!(out.get_pixel(5, 5).0, [255; 4]);
     }
 }

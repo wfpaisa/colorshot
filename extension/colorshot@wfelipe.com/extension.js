@@ -3,7 +3,10 @@
 // Además, mientras el selector está abierto, la barra superior pasa a estar debajo de las
 // ventanas (para marcar encima de ella y que salga en la captura), las esquinas activas no
 // abren la vista general y el selector puede capturar solo la zona elegida.
+import {ColorPicker} from './colorPicker.js';
+import {AreaSelector} from './selector.js';
 import Clutter from 'gi://Clutter';
+import {PopupShortcuts} from './popupShortcuts.js';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
@@ -18,6 +21,14 @@ const IFACE = `<node>
     </method>
     <method name="Fullscreen">
       <arg type="a(ii)" direction="out" name="corners"/>
+    </method>
+    <method name="PickColor">
+      <arg type="as" direction="out" name="kept"/>
+      <arg type="s" direction="out" name="selected"/>
+    </method>
+    <method name="SelectArea">
+      <arg type="s" direction="in" name="path"/>
+      <arg type="(uuuuuu)" direction="out" name="geometry"/>
     </method>
     <method name="Area">
       <arg type="i" direction="in" name="x"/>
@@ -36,13 +47,13 @@ const KINDS = [
     Meta.WindowType.UTILITY,
 ];
 
-// El selector es una ventana «colorshot» por monitor: un dock o, sobre un monitor con una
-// app a pantalla completa, una ventana a pantalla completa y siempre encima.
+// El selector es una ventana «colorshot» por monitor: un dock en X11/XWayland o una ventana
+// a pantalla completa (en Wayland puro xdg-shell no soporta `is_above`).
 function isSelector(window) {
     if (window.get_title() !== 'colorshot')
         return false;
     return window.get_window_type() === Meta.WindowType.DOCK ||
-        (window.is_fullscreen() && window.is_above());
+        window.is_fullscreen();
 }
 
 // Proceso dueño de una conexión de D-Bus.
@@ -76,6 +87,7 @@ function screenshotArea(x, y, width, height, stream) {
 
 export default class ColorShot extends Extension {
     enable() {
+        this._popupShortcuts = new PopupShortcuts();
         this._object = Gio.DBusExportedObject.wrapJSObject(IFACE, this);
         this._object.export(Gio.DBus.session, '/com/wfelipe/ColorShot');
         this._name = Gio.bus_own_name(Gio.BusType.SESSION, 'com.wfelipe.ColorShot',
@@ -146,6 +158,9 @@ export default class ColorShot extends Extension {
     }
 
     disable() {
+        this._popupShortcuts?.destroy();
+        this._popupShortcuts = null;
+        this._selection?.cancel();
         global.display.disconnectObject(this);
         this._selectors.forEach(window => window.disconnectObject(this));
         this._selectors.clear();
@@ -155,6 +170,68 @@ export default class ColorShot extends Extension {
         if (this._name)
             Gio.bus_unown_name(this._name);
         this._name = 0;
+    }
+
+    async _select(selector, sender) {
+        if (!this._object || this._selection || Main.sessionMode.isLocked ||
+            Main.sessionMode.isGreeter)
+            return null;
+        this._selection = selector;
+        const watch = Gio.bus_watch_name_on_connection(Gio.DBus.session, sender,
+            Gio.BusNameWatcherFlags.NONE, null, () => selector.cancel());
+        try {
+            return await selector.open();
+        } finally {
+            Gio.bus_unwatch_name(watch);
+            this._selection = null;
+            selector.close();
+        }
+    }
+
+    async PickColorAsync(_args, invocation) {
+        try {
+            const sender = invocation.get_sender();
+            const pid = await callerPid(sender);
+            const executable = GLib.file_read_link(`/proc/${pid}/exe`);
+            if (GLib.path_get_basename(executable) !== 'colorshot')
+                throw new Error('Expected a ColorShot client');
+            const picker = new ColorPicker();
+            const selected = await this._select(picker, sender);
+            invocation.return_value(new GLib.Variant('(ass)', [picker.kept, selected ?? '']));
+        } catch (e) {
+            invocation.return_error_literal(Gio.DBusError, Gio.DBusError.FAILED, e.message);
+        }
+    }
+
+    async SelectAreaAsync([path], invocation) {
+        const sender = invocation.get_sender();
+        const cancelled = () => invocation.return_value(
+            new GLib.Variant('((uuuuuu))', [[0, 0, 0, 0, 0, 0]]));
+        try {
+            const pid = await callerPid(sender);
+            const executable = GLib.file_read_link(`/proc/${pid}/exe`);
+            const dir = GLib.path_get_dirname(path);
+            if (GLib.path_get_basename(executable) !== 'colorshot' ||
+                !GLib.path_get_basename(dir).startsWith(`colorshot-${pid}-`) ||
+                GLib.path_get_basename(path) !== 'area.png')
+                throw new Error('Expected a ColorShot client');
+            const selector = new AreaSelector();
+            const rect = await this._select(selector, sender);
+            if (!rect || Main.sessionMode.isLocked || !this._object)
+                return cancelled();
+
+            const {x, y, width, height} = rect;
+            const stream = Gio.File.new_for_path(path).create(Gio.FileCreateFlags.PRIVATE, null);
+            try {
+                await screenshotArea(x, y, width, height, stream);
+            } finally {
+                stream.close(null);
+            }
+            invocation.return_value(new GLib.Variant('((uuuuuu))',
+                [[x, y, width, height, selector.width, selector.height]]));
+        } catch (e) {
+            invocation.return_error_literal(Gio.DBusError, Gio.DBusError.FAILED, e.message);
+        }
     }
 
     // Guarda en `path` (que no debe existir) un PNG de la zona, en coordenadas del escenario.

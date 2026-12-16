@@ -93,8 +93,18 @@ It installs:
 - the interface icons (`~/.local/share/colorshot/icons`)
 - the GNOME Shell extension `colorshot@wfelipe.com`
 
-Log out and back in once so GNOME loads the extension. It is needed for **Capture Window**,
-for drawing the selector over the top bar and for capturing only the chosen area.
+Log out and back in after installing or updating the extension. On GNOME, **Capture Area**
+and OCR use a live crosshair over the desktop, including the top bar. Drag to select,
+hold Shift for a square or Space to move the selection, then release the mouse to capture.
+Click without dragging to capture one monitor, or press Esc to cancel. If the native
+selector is unavailable, ColorShot uses its own selector. **Capture Window** still
+requires the extension.
+
+The GNOME color picker freezes the desktop and shows a magnified grid, HEX value
+and pointer coordinates. Scroll to zoom, hold Shift for fine movement or use the
+arrow keys to step a single image pixel. Right-click to keep extra colors, then
+click or press Enter to copy. Esc exits without copying. Extra colors are saved
+to the palette when the picker closes.
 
 Pick a version with `bash -s -- --version v0.1.0`. You can also download the archive from
 [Releases](https://github.com/wfpaisa/colorshot/releases), extract it and run `./install.sh`.

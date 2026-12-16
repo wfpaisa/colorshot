@@ -274,6 +274,7 @@ impl Editor {
                         .min_size(vec2(76., 28.));
                         if ui.add_enabled(changed, resize).clicked() {
                             self.commit_text();
+                            self.crop = None;
                             self.doc.resize(w, h);
                             ui.close();
                         }
@@ -307,9 +308,10 @@ impl Editor {
                         factor = 1.25;
                     }
                     if factor != 1. {
-                        // Acercar sobre el centro del lienzo.
-                        self.zoom = (self.zoom * factor).clamp(0.0001, 64.);
-                        self.pan *= factor;
+                        // Acercar sobre el centro del lienzo sin desplazar si el zoom ya está acotado.
+                        let next = (self.zoom * factor).clamp(0.0001, 64.);
+                        self.pan *= next / self.zoom;
+                        self.zoom = next;
                     }
                 });
                 separator(ui);

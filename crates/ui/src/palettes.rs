@@ -1,4 +1,4 @@
-//! Ventana de paletas de colores: columnas a lo ancho con su HEX y un dato secundario y, a la
+//! Ventana de paletas de colores: columnas a lo ancho con un dato principal y otro secundario y, a la
 //! derecha, la biblioteca (los últimos colores del cuentagotas y las paletas guardadas).
 //!
 //! Al pasar el ratón por una columna salen sus acciones (quitar, tonos, arrastrar, copiar); por
@@ -52,6 +52,7 @@ const DUPLICATE: Icon = ("20-palette-duplicate", icon::COPY);
 const REMOVE: Icon = ("20-palette-remove", icon::X);
 const SHADES: Icon = ("20-palette-shades", icon::STACK);
 const DRAG: Icon = ("20-palette-drag", icon::ARROWS_LEFT_RIGHT);
+const COPY_ALL: Icon = ("20-palette-clipboard", icon::CLIPBOARD);
 const COPY: Icon = ("20-palette-copy", icon::COPY);
 const DUPLICATE_COLOR: Icon = ("20-palette-duplicate-color", icon::PLUS_SQUARE);
 
@@ -75,8 +76,9 @@ struct Picker {
     clipped: bool,
     sv: Option<egui::TextureHandle>,
     sv_hue: f32,
-    /// Degradado de cada deslizador.
+    /// Degradado de cada deslizador y la clave `(view, channels)` con que se generó.
     tracks: Vec<egui::TextureHandle>,
+    tracks_key: Option<(View, [u32; 4])>,
     /// Columna y área del cuadro anterior, para cerrarlo al pulsar fuera.
     anchor: Rect,
     area: Rect,
@@ -94,6 +96,7 @@ impl Picker {
             sv: None,
             sv_hue: -1.,
             tracks: Vec::new(),
+            tracks_key: None,
             anchor,
             area: Rect::from_min_size(at, Vec2::ZERO),
             opened: true,
@@ -259,7 +262,8 @@ pub struct PaletteWindow {
     radius: u8,
     /// Desenfoque de lo que hay detrás de la barra lateral, como el de Preferencias.
     blur: Option<crate::blur::Blur>,
-    // «Frosted glass» de los ajustes; se relee con el archivo de paletas.
+    // «Frosted glass» de los ajustes; se relee solo si cambió `settings.ron`.
+    settings_stamp: Option<SystemTime>,
     glass: Option<Glass>,
     side_fill: Color32,
 }
@@ -270,21 +274,92 @@ fn color(c: Rgb) -> Color32 {
 
 /// Texto legible encima del color.
 fn ink(c: Rgb) -> Color32 {
-    if palettes::luminance(c) > 0.55 {
-        Color32::from_gray(20)
+    if palettes::contrast(c, [0; 3]) > palettes::contrast(c, [255; 3]) {
+        Color32::BLACK
     } else {
         Color32::WHITE
     }
+}
+
+fn grade(ratio: f32, large: bool) -> &'static str {
+    let (aa, aaa) = if large { (3., 4.5) } else { (4.5, 7.) };
+    if ratio >= aaa {
+        "AAA"
+    } else if ratio >= aa {
+        "AA"
+    } else {
+        "×"
+    }
+}
+
+/// La A se pinta con el color evaluado, el resultado con la tinta más legible.
+fn contrast_preview(ui: &mut Ui, column: Rect, c: Rgb, ink: Color32) {
+    let x = column.center().x;
+    for (row, fg) in [[255; 3], [0; 3]].into_iter().enumerate() {
+        let y = column.top() + 32. + row as f32 * 28.;
+        let ratio = palettes::contrast(c, fg);
+        let normal = grade(ratio, false);
+        let large = grade(ratio, true);
+        let p = ui.painter();
+        p.text(
+            pos2(x - 46., y),
+            Align2::CENTER_CENTER,
+            "A",
+            FontId::new(21., egui::FontFamily::Name(theme::BOLD.into())),
+            color(fg),
+        );
+        p.text(
+            pos2(x - 27., y),
+            Align2::LEFT_CENTER,
+            format!("{ratio:.2}:1"),
+            FontId::proportional(12.),
+            ink,
+        );
+        let badge = Rect::from_center_size(pos2(x + 41., y), vec2(34., 19.));
+        p.rect_filled(badge, 6., ink.gamma_multiply(0.13));
+        p.text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            normal,
+            FontId::proportional(11.),
+            ink,
+        );
+        let line = Rect::from_center_size(pos2(x, y), vec2(120., 26.));
+        ui.interact(line, ui.id().with(("contrast", row)), Sense::hover())
+            .on_hover_text(format!(
+                "WCAG 2.2 · #{} · {ratio:.3}:1\n{}  {normal}\n{}  {large}",
+                palettes::hex(fg),
+                t("Normal text"),
+                t("Large text")
+            ));
+    }
+}
+
+fn palette_text(colors: &[Rgb], format: impl Fn(Rgb) -> String) -> String {
+    colors
+        .iter()
+        .copied()
+        .map(format)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn mtime() -> Option<SystemTime> {
     std::fs::metadata(palettes::path()?).ok()?.modified().ok()
 }
 
+fn settings_mtime() -> Option<SystemTime> {
+    std::fs::metadata(colorshot_core::settings::path()?)
+        .ok()?
+        .modified()
+        .ok()
+}
+
 /// Nombre corto de cada dato secundario, para su menú.
 pub(crate) fn secondary_name(kind: Secondary) -> &'static str {
     match kind {
         Secondary::Name => t("Name"),
+        Secondary::Hex => "HEX",
         Secondary::Rgb => "RGB",
         Secondary::Hsl => "HSL",
         Secondary::Hsb => "HSB",
@@ -295,11 +370,12 @@ pub(crate) fn secondary_name(kind: Secondary) -> &'static str {
     }
 }
 
-/// El dato secundario de `c`, bajo su HEX.
+/// El dato secundario de `c`, bajo el dato principal.
 pub fn secondary(c: Rgb, kind: Secondary) -> String {
     let pct = |v: f32| (v * 100.).round();
     match kind {
         Secondary::Name => palettes::name(c).to_owned(),
+        Secondary::Hex => view_text(c, View::Picker),
         Secondary::Rgb => format!("{}, {}, {}", c[0], c[1], c[2]),
         Secondary::Hsl => {
             let [h, s, l] = palettes::to_hsl(c);
@@ -357,6 +433,7 @@ impl PaletteWindow {
             view: Rect::NOTHING,
             radius: 0,
             blur: None,
+            settings_stamp: settings_mtime(),
             glass: Settings::load().glass(),
             side_fill: gnome.header,
         }
@@ -401,6 +478,11 @@ impl PaletteWindow {
         self.copy_text(ctx, format!("#{}", palettes::hex(c)));
     }
 
+    fn copy_all(&mut self, ctx: &egui::Context, format: impl Fn(Rgb) -> String) {
+        ctx.copy_text(palette_text(self.colors(), format));
+        self.notify(t("All colors copied").to_owned());
+    }
+
     fn copy_text(&mut self, ctx: &egui::Context, text: String) {
         ctx.copy_text(text.clone());
         self.notify(tf("Copied {}", &[&text]));
@@ -432,8 +514,8 @@ impl PaletteWindow {
         }
         self.dirty = false;
         // «Picked colors» lo escribe el cuentagotas, otro proceso: si cambió desde la última
-        // lectura, manda el del archivo.
-        if mtime() != self.stamp {
+        // lectura y no se está editando «Picked colors», se conserva la lista del archivo.
+        if mtime() != self.stamp && self.shown != Shown::Picked {
             self.store.picked = Palettes::load().picked;
         }
         if let Err(error) = self.store.save() {
@@ -448,7 +530,11 @@ impl PaletteWindow {
             return;
         }
         self.checked = Instant::now();
-        self.glass = Settings::load().glass();
+        let settings_stamp = settings_mtime();
+        if settings_stamp != self.settings_stamp {
+            self.settings_stamp = settings_stamp;
+            self.glass = Settings::load().glass();
+        }
         let stamp = mtime();
         if stamp == self.stamp || self.dragging.is_some() {
             return;
@@ -515,7 +601,7 @@ impl PaletteWindow {
         let Some((target, receiver)) = &self.eyedropper else {
             return;
         };
-        let target = *target;
+        let mut target = *target;
         let mut done = None;
         let mut kept = Vec::new();
         while let Ok(pick) = receiver.try_recv() {
@@ -524,19 +610,38 @@ impl PaletteWindow {
                 Pick::Done(rgb) => done = Some(rgb),
             }
         }
-        // Los del clic derecho se suman a la paleta abierta; en «Picked colors» ya están en el
-        // archivo y llegan al releerlo.
+        // Los del clic derecho se suman a la paleta abierta por la izquierda; en «Picked colors»
+        // ya están en el archivo y llegan al releerlo.
         if !kept.is_empty() {
             if self.shown == Shown::Picked {
                 self.checked = Instant::now() - Duration::from_secs(1);
                 self.reload_if_changed();
-            } else if let Some(colors) = self.colors_mut() {
-                for rgb in kept {
-                    if colors.len() < COLORS_MAX {
-                        colors.push(rgb);
+                self.scroll = 0.;
+            } else {
+                let mut added = 0;
+                if let Some(colors) = self.colors_mut() {
+                    for rgb in kept {
+                        if colors.len() < COLORS_MAX {
+                            colors.insert(0, rgb);
+                            added += 1;
+                        }
                     }
                 }
-                self.scroll = f32::MAX;
+                if added > 0 {
+                    if let Some(picker) = &mut self.picker {
+                        picker.column += added;
+                    }
+                    if let Some(shades) = &mut self.shades {
+                        *shades += added;
+                    }
+                    if let Some(i) = &mut target {
+                        *i += added;
+                    }
+                    if let Some((slot, _)) = &mut self.eyedropper {
+                        *slot = target;
+                    }
+                    self.scroll = 0.;
+                }
             }
         }
         let Some(rgb) = done else {
@@ -546,6 +651,9 @@ impl PaletteWindow {
         // El cuentagotas ya lo añadió a «Picked colors» en el archivo.
         self.checked = Instant::now() - Duration::from_secs(1);
         self.reload_if_changed();
+        if self.shown == Shown::Picked && rgb.is_some() {
+            self.scroll = 0.;
+        }
         let (Some(rgb), Some(i)) = (rgb, target) else {
             return;
         };
@@ -787,6 +895,19 @@ impl PaletteWindow {
     /// Acciones de la paleta elegida: guardar «Picked colors» como paleta, o duplicar y borrar.
     fn entry_actions(&mut self, ui: &mut Ui, shown: Shown) {
         let g = self.gnome;
+        let view = self.store.view;
+        let label = if view == View::Picker {
+            "HEX"
+        } else {
+            view_name(view)
+        };
+        if !self.colors().is_empty()
+            && small_button(ui, &g, COPY_ALL, None)
+                .on_hover_text(format!("{} · {label}", t("Copy all colors")))
+                .clicked()
+        {
+            self.copy_all(ui.ctx(), |c| view_text(c, view));
+        }
         match shown {
             Shown::Picked => {
                 if !self.store.picked.is_empty()
@@ -980,6 +1101,9 @@ impl PaletteWindow {
                     && side.is_none()
                     && pointer.is_some_and(|p| rect.contains(p)));
             if hovered {
+                if self.dragging.is_none() && self.picker.is_none() {
+                    contrast_preview(ui, rect, c, ink);
+                }
                 self.actions(ui, i, rect, c, ink);
             }
             // El HEX y el fondo de la columna abren (o cierran) el selector.
@@ -1134,6 +1258,18 @@ impl PaletteWindow {
                         colors.remove(i);
                     }
                     self.picker = None;
+                    self.shades = self.shades.and_then(|s| match s.cmp(&i) {
+                        std::cmp::Ordering::Less => Some(s),
+                        std::cmp::Ordering::Equal => None,
+                        std::cmp::Ordering::Greater => Some(s - 1),
+                    });
+                    if let Some((slot, _)) = &mut self.eyedropper {
+                        *slot = slot.and_then(|t| match t.cmp(&i) {
+                            std::cmp::Ordering::Less => Some(t),
+                            std::cmp::Ordering::Equal => None,
+                            std::cmp::Ordering::Greater => Some(t - 1),
+                        });
+                    }
                 }
                 1 if response.clicked() => {
                     self.shades = Some(i);
@@ -1155,9 +1291,17 @@ impl PaletteWindow {
         if let Some(colors) = self.colors_mut() {
             colors.insert(i + 1, c);
         }
-        // El selector sigue sobre su color aunque se corra.
+        // El selector, los tonos y el cuentagotas siguen sobre su color aunque se corra.
         if let Some(picker) = self.picker.as_mut().filter(|p| p.column > i) {
             picker.column += 1;
+        }
+        if let Some(shades) = self.shades.as_mut().filter(|s| **s > i) {
+            *shades += 1;
+        }
+        if let Some((Some(target), _)) = &mut self.eyedropper
+            && *target > i
+        {
+            *target += 1;
         }
     }
 
@@ -1241,6 +1385,18 @@ impl PaletteWindow {
                     copy = true;
                     ui.close();
                 }
+                let kind = self.store.secondary;
+                if ui
+                    .button(format!(
+                        "{} · {}",
+                        t("Copy all colors"),
+                        secondary_name(kind)
+                    ))
+                    .clicked()
+                {
+                    self.copy_all(ui.ctx(), |c| secondary(c, kind));
+                    ui.close();
+                }
                 ui.separator();
                 ui.label(
                     egui::RichText::new(t("Secondary info"))
@@ -1309,6 +1465,7 @@ impl PaletteWindow {
         let mut changed: Option<Rgb> = None;
         let mut slid = false;
         let mut new_view = None;
+        let mut menu_open = false;
         let mut copy = false;
         let mut pick = false;
         let shown = egui::Area::new(Id::new("palette-picker"))
@@ -1346,7 +1503,7 @@ impl PaletteWindow {
                                 ))
                                 .frame(false),
                             );
-                            egui::Popup::menu(&button)
+                            menu_open = egui::Popup::menu(&button)
                                 .gap(6.)
                                 .frame(popup_frame(&g))
                                 .show(|ui| {
@@ -1360,7 +1517,8 @@ impl PaletteWindow {
                                             ui.close();
                                         }
                                     }
-                                });
+                                })
+                                .is_some();
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 copy = bar_button(ui, &g, COPY)
                                     .on_hover_text(view_text(current, view))
@@ -1409,7 +1567,7 @@ impl PaletteWindow {
         if pick {
             self.eyedropper(ctx, Some(column));
         }
-        if outside && !opened {
+        if outside && !opened && !menu_open {
             self.picker = None;
         }
     }
@@ -1499,6 +1657,11 @@ impl Picker {
             }
         };
         self.channels = Some((view, channels));
+        let key = (view, channels.map(f32::to_bits));
+        if self.tracks_key == Some(key) && self.tracks.len() >= sliders(view).len() {
+            return;
+        }
+        self.tracks_key = Some(key);
         for k in 0..sliders(view).len() {
             let image =
                 egui::ColorImage::from_rgba_unmultiplied([96, 1], &track_pixels(view, channels, k));
@@ -1602,8 +1765,10 @@ fn picker_square(
 fn picker_sliders(ui: &mut Ui, g: &Gnome, picker: &mut Picker, view: View) -> Option<Rgb> {
     let (_, mut channels) = picker.channels?;
     let mut moved = false;
+    let mut fitted = fit(view, channels);
     ui.spacing_mut().item_spacing.y = 6.;
     for (k, &(name, min, max, decimals)) in sliders(view).iter().enumerate() {
+        let mut step_changed = false;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(t(name)).size(13.5).color(g.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1616,7 +1781,7 @@ fn picker_sliders(ui: &mut Ui, g: &Gnome, picker: &mut Picker, view: View) -> Op
                         .fixed_decimals(decimals)
                         .speed((max - min) / 300.),
                 );
-                moved |= value.changed();
+                step_changed |= value.changed();
             });
         });
         let (rect, response) = ui.allocate_exact_size(vec2(PICKER, 22.), Sense::click_and_drag());
@@ -1633,14 +1798,17 @@ fn picker_sliders(ui: &mut Ui, g: &Gnome, picker: &mut Picker, view: View) -> Op
         {
             let f = ((p.x - track.left()) / track.width()).clamp(0., 1.);
             channels[k] = min + (max - min) * f;
+            step_changed = true;
+        }
+        if step_changed {
             moved = true;
+            fitted = fit(view, channels);
         }
         let f = ((channels[k] - min) / (max - min)).clamp(0., 1.);
-        let (knob_color, _) = fit(view, channels);
         handle(
             ui,
             pos2(track.left() + f * track.width(), track.center().y),
-            color(knob_color),
+            color(fitted.0),
         );
         ui.add_space(4.);
     }
@@ -1655,7 +1823,7 @@ fn picker_sliders(ui: &mut Ui, g: &Gnome, picker: &mut Picker, view: View) -> Op
     if !moved {
         return None;
     }
-    let (rgb, clipped) = fit(view, channels);
+    let (rgb, clipped) = fitted;
     picker.channels = Some((view, channels));
     picker.clipped = clipped;
     Some(rgb)
@@ -1848,6 +2016,31 @@ fn small_button(ui: &mut Ui, g: &Gnome, glyph: Icon, warn: Option<Color32>) -> e
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn contrast_thresholds() {
+        assert!((palettes::contrast([0; 3], [255; 3]) - 21.).abs() < 0.00001);
+        assert_eq!(palettes::contrast([32; 3], [32; 3]), 1.);
+        assert_eq!(grade(palettes::contrast([119; 3], [255; 3]), false), "×");
+        assert_eq!(grade(palettes::contrast([118; 3], [255; 3]), false), "AA");
+        assert_eq!(grade(4.4999, false), "×");
+        assert_eq!(grade(3., true), "AA");
+        assert_eq!(grade(4.5, true), "AAA");
+        assert_eq!(grade(7., false), "AAA");
+    }
+
+    #[test]
+    fn copy_palette_in_each_format() {
+        let colors = [[244, 39, 52], [27, 27, 28]];
+        assert_eq!(
+            palette_text(&colors, |c| secondary(c, Secondary::Hex)),
+            "#F42734\n#1B1B1C"
+        );
+        assert_eq!(
+            palette_text(&colors, |c| view_text(c, View::Rgb)),
+            "244, 39, 52\n27, 27, 28"
+        );
+    }
+
     #[test]
     fn secondary_formats() {
         let c = [0x27, 0x27, 0x42];

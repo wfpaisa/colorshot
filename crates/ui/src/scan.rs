@@ -38,7 +38,7 @@ impl Scan {
     pub fn over(&self, now: Instant) -> bool {
         self.finished
             .as_ref()
-            .is_some_and(|(at, ..)| now - *at > RESULT)
+            .is_some_and(|(at, ..)| now.saturating_duration_since(*at) > RESULT)
     }
 
     /// Pinta sobre `rect`; devuelve `false` cuando ya no queda nada que mostrar.
@@ -56,7 +56,7 @@ impl Scan {
         let since_done = self
             .finished
             .as_ref()
-            .map(|(at, ..)| (now - *at).as_secs_f32());
+            .map(|(at, ..)| now.saturating_duration_since(*at).as_secs_f32());
         let scan_alpha = since_done.map_or(1., |s| 1. - (s / 0.25).min(1.));
         let fade_out = since_done.map_or(1., |s| {
             let left = RESULT.as_secs_f32() - s;
@@ -79,7 +79,7 @@ impl Scan {
         now: Instant,
         alpha: f32,
     ) {
-        let t = (now - self.started).as_secs_f32() / SWEEP;
+        let t = now.saturating_duration_since(self.started).as_secs_f32() / SWEEP;
         // Ida y vuelta con suavizado en los extremos.
         let phase = t.fract();
         let down = phase < 0.5;
@@ -134,7 +134,9 @@ impl Scan {
             painter.line_segment([corner, corner + vec2(0., len * dy)], stroke);
         }
         if rect.height() > 60. && rect.width() > 120. {
-            let dots = ".".repeat(1 + ((now - self.started).as_secs_f32() * 3.) as usize % 3);
+            let dots = ".".repeat(
+                1 + (now.saturating_duration_since(self.started).as_secs_f32() * 3.) as usize % 3,
+            );
             chip(
                 painter,
                 rect.center_bottom() - vec2(0., 22.),

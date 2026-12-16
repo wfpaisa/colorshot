@@ -151,9 +151,8 @@ impl AreaSelector {
     }
     pub fn ui(&mut self, ctx: &Context) -> Option<SelectorResult> {
         ctx.set_cursor_icon(match self.mode {
-            Mode::Screen { .. } | Mode::Window(_) | Mode::Color { image: None, .. } => {
-                CursorIcon::Default
-            }
+            Mode::Screen { .. } | Mode::Window(_) => CursorIcon::Default,
+            Mode::Color { image: None, .. } => CursorIcon::Progress,
             _ => CursorIcon::Crosshair,
         });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -299,6 +298,9 @@ impl AreaSelector {
         }
         // La razón física compensa HiDPI y el tamaño real del viewport por eje.
         let physical = screen.size() * ctx.pixels_per_point();
+        if physical.x <= 0. || physical.y <= 0. {
+            return None;
+        }
         let scale = Vec2::new(bounds.0 as f32 / physical.x, bounds.1 as f32 / physical.y)
             * ctx.pixels_per_point();
         let to_pixel = |p: Pos2| {
@@ -848,7 +850,7 @@ mod tests {
         );
         assert!(result.is_none());
         assert!(output.shapes.is_empty());
-        assert_eq!(output.platform_output.cursor_icon, CursorIcon::Default);
+        assert_eq!(output.platform_output.cursor_icon, CursorIcon::Progress);
         output.textures_delta.clear();
         selector.set_image(RgbaImage::from_pixel(
             400,

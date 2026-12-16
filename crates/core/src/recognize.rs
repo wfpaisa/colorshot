@@ -27,8 +27,11 @@ pub enum RecognizeError {
 
 /// Primero busca códigos (son exactos); si no hay, reconoce texto.
 pub fn recognize(image: &RgbaImage) -> Result<Recognized, RecognizeError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
-    let path = dir.join(format!("colorshot-ocr-{}.png", std::process::id()));
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("colorshot-ocr-{}-{seq}.png", std::process::id()));
     // Texto pequeño se reconoce mejor ampliado; tesseract prefiere letras de ~30 px.
     let scaled;
     let image = if image.height() < 400 {
@@ -42,7 +45,12 @@ pub fn recognize(image: &RgbaImage) -> Result<Recognized, RecognizeError> {
     } else {
         image
     };
-    image.save(&path)?;
+    let png = crate::save::encode_fast(image).map_err(|e| match e {
+        crate::save::SaveError::Io(io) => RecognizeError::Io(io),
+        crate::save::SaveError::Image(img) => RecognizeError::Image(img),
+        other => RecognizeError::Io(std::io::Error::other(other)),
+    })?;
+    std::fs::write(&path, png)?;
     let result = codes(&path)
         .map(Recognized::Code)
         .map(Ok)
@@ -112,13 +120,16 @@ pub fn install_hint() -> &'static str {
 
 /// Inglés más el idioma del sistema, si sus datos están instalados.
 fn languages() -> String {
-    let installed = Command::new("tesseract")
-        .arg("--list-langs")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+    static INSTALLED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let installed = INSTALLED.get_or_init(|| {
+        Command::new("tesseract")
+            .arg("--list-langs")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    });
     let system = crate::i18n::current().code();
-    pick_languages(&installed, system)
+    pick_languages(installed, system)
 }
 
 fn pick_languages(installed: &str, system: &str) -> String {

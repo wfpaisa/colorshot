@@ -160,7 +160,7 @@ impl Preview {
         );
         // Arrastrar mueve la miniatura y un clic la abre en el editor.
         if response.drag_started_by(egui::PointerButton::Primary) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            crate::frame::start_drag(&ctx);
         }
         if response.clicked() {
             action = Some(PreviewAction::Edit);

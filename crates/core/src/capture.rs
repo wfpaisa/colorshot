@@ -101,6 +101,51 @@ pub async fn capture_full() -> Result<Capture, CaptureError> {
     }
     Err(CaptureError::Unavailable(error.to_string()))
 }
+/// Colores conservados con clic derecho y color final (vacío al cancelar).
+pub async fn pick_color() -> Result<(Vec<String>, String), CaptureError> {
+    let reply = ashpd::zbus::Connection::session()
+        .await?
+        .call_method(
+            Some("com.wfelipe.ColorShot"),
+            "/com/wfelipe/ColorShot",
+            Some("com.wfelipe.ColorShot"),
+            "PickColor",
+            &(),
+        )
+        .await?;
+    Ok(reply.body().deserialize()?)
+}
+
+/// La extensión devuelve coordenadas del escenario. Un ancho cero indica Escape.
+pub async fn select_area() -> Result<Option<(Capture, Rect, (u32, u32))>, CaptureError> {
+    let dir = private_dir()?;
+    let path = dir.join("area.png");
+    let result = async {
+        let name = path.to_str().ok_or(CaptureError::InvalidUri)?;
+        let reply = ashpd::zbus::Connection::session()
+            .await?
+            .call_method(
+                Some("com.wfelipe.ColorShot"),
+                "/com/wfelipe/ColorShot",
+                Some("com.wfelipe.ColorShot"),
+                "SelectArea",
+                &(name,),
+            )
+            .await?;
+        let (x, y, w, h, width, height): (u32, u32, u32, u32, u32, u32) =
+            reply.body().deserialize()?;
+        if w == 0 {
+            return Ok(None);
+        }
+        let capture = load_and_remove(&path)?;
+        Ok(Some((capture, Rect { x, y, w, h }, (width, height))))
+    }
+    .await;
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+    result
+}
+
 /// Solo una zona, en coordenadas lógicas del escritorio, con la extensión de GNOME
 /// `colorshot@wfelipe.com`. El portal codifica todos los monitores en un PNG (más de un
 /// segundo con dos monitores HiDPI); así GNOME codifica solo la zona. La extensión solo

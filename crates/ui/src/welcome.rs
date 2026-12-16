@@ -3,8 +3,8 @@
 //! y el inicio automático, con las tarjetas y controles de Preferencias.
 use crate::frame;
 use crate::preferences::{
-    BAR, OK, PAD, after_capture, appearance, autostart_path, group, keycaps, language, pill, row,
-    saving, set_autostart, suggested, switch,
+    BAR, OK, PAD, after_capture, appearance, autostart_enabled, group, keycaps, language, pill,
+    row, saving, set_autostart, suggested, switch,
 };
 use crate::theme::Gnome;
 use colorshot_core::extensions::{self, State};
@@ -69,6 +69,7 @@ pub struct Welcome {
     installed: Vec<Option<String>>,
     // Lo que muestran los ajustes rápidos; se relee al cambiar de paso.
     settings: Settings,
+    dirty: bool,
     // Al abrir o cambiar de paso, el contenido vuelve arriba (eframe recuerda el desplazamiento).
     top: bool,
 }
@@ -99,6 +100,7 @@ impl Welcome {
             checked: 0.,
             installed: Vec::new(),
             settings: Settings::default(),
+            dirty: false,
             top: true,
         };
         welcome.refresh();
@@ -563,10 +565,14 @@ impl Welcome {
             if settings.language != self.settings.language {
                 i18n::set(settings.language);
             }
-            if let Err(error) = settings.save() {
+            self.settings = settings;
+            self.dirty = true;
+        }
+        if self.dirty && !ui.ctx().input(|i| i.pointer.any_down()) {
+            self.dirty = false;
+            if let Err(error) = self.settings.save() {
                 self.status = Some(error.to_string());
             }
-            self.settings = settings;
         }
     }
 
@@ -662,9 +668,9 @@ impl Welcome {
                 Some(t("Keeps the tray icon and shortcuts ready")),
                 false,
                 |ui| {
-                    let mut enabled = autostart_path().is_some_and(|p| p.is_file());
+                    let mut enabled = autostart_enabled(ui.ctx());
                     if switch(ui, &g, &mut enabled).clicked() {
-                        self.status = set_autostart(enabled, &self.binary).err();
+                        self.status = set_autostart(ui.ctx(), enabled, &self.binary).err();
                     }
                 },
             );
