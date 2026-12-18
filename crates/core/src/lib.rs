@@ -3,6 +3,7 @@ pub mod capture;
 pub mod clipboard;
 pub mod command;
 pub mod extensions;
+pub mod gnomekit;
 pub mod hotkeys;
 pub mod i18n;
 pub mod monitors;
