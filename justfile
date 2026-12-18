@@ -25,6 +25,8 @@ install: build icons
     install -Dm755 target/release/colorshot "$HOME/.local/bin/colorshot"
     # Logo y lanzador; el app_id de las ventanas es colorshot, como el .desktop.
     install -Dm644 assets/logo.svg "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/colorshot.svg"
+    # Icono de la barra superior con GnomeKit: GNOME Shell lo busca por nombre en el tema.
+    install -Dm644 assets/colorshot-symbolic.svg "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/colorshot-symbolic.svg"
     sed "s|^Exec=colorshot|Exec=$HOME/.local/bin/colorshot|" assets/colorshot.desktop | install -Dm644 /dev/stdin "${XDG_DATA_HOME:-$HOME/.local/share}/applications/colorshot.desktop"
     -gtk-update-icon-cache -q -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
     # Extensión de GNOME para «Capture Window»; la primera vez hay que volver a iniciar sesión.
@@ -48,6 +50,7 @@ release:
     install -m755 target/docker/release/colorshot install.sh "$out/"
     install -m644 assets/colorshot.desktop "$out/"
     install -m644 assets/logo.svg "$out/colorshot.svg"
+    install -m644 assets/colorshot-symbolic.svg "$out/"
     install -m644 assets/icons/*/*.svg "$out/icons/"
     cp -r extension/colorshot@wfelipe.com "$out/extension/"
     install -m644 LICENSE README.md "$out/"

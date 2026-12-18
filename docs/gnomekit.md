@@ -44,9 +44,29 @@ largest monitor scale. ColorShot maps one into the other with GnomeKit's SDK
 The selector is gone before GnomeKit reports the result, so it is never in the capture.
 ColorShot's thumbnail window stays fully transparent until the capture arrives.
 
+## Top bar icon
+
+With GnomeKit, ColorShot's icon and menu are drawn in the top bar by GNOME Shell, without the
+AppIndicator extension (`crates/core/src/panel.rs`). A click captures an area, a middle click
+repeats the last area, and the menu has the eight entries GnomeKit allows: the three captures,
+**Read Text / QR**, **Pick Color**, **Color Palettes**, **Preferences…** and **Quit**. GnomeKit
+menus have no submenus, so the entries under **More** stay in the SNI tray only. The labels are
+fixed when the icon is registered, so ColorShot registers it again when the language changes.
+
+The icon needs `panel.indicators` and the `indicator-actions` feature, and
+`colorshot-symbolic` installed in the icon theme (`just install` and `install.sh` do it; the
+AppImage does not, so it keeps the tray). Without them, or when the user does not allow the
+icon, ColorShot shows the SNI tray, which needs the AppIndicator extension, and tries GnomeKit
+again every 30 seconds. While GnomeKit shows the icon the SNI one is removed, so it never
+appears twice.
+
+ColorShot asks for `panel.indicators` at startup only when nothing else could show its icon
+(no SNI host on the bus), and only once per run: without it the app would have no icon or menu.
+Otherwise it uses what was already allowed.
+
 ## Permissions
 
-GnomeKit asks when the user starts a capture or the color picker, never at startup:
+GnomeKit asks for these when the user starts a capture or the color picker, never at startup:
 
 | Capability | Why |
 | --- | --- |

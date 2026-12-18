@@ -60,7 +60,7 @@
 | `zbar` (`zbarimg`) | Read QR and bar codes |
 | `zenity` | "Open File" dialog |
 | `libnotify` (`notify-send`) | Notifications |
-| [AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/) GNOME extension | Tray icon |
+| [GnomeKit](https://github.com/wfpaisa/GnomeKit) or the [AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/) GNOME extension | Top bar icon ([GnomeKit](docs/gnomekit.md#top-bar-icon) first, the tray otherwise) |
 
 <details>
 <summary>Install dependencies</summary>

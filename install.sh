@@ -35,7 +35,8 @@ uninstall() {
     fi
     rm -f "${BIN_DIR}/colorshot" \
         "${DATA_DIR}/applications/colorshot.desktop" \
-        "${DATA_DIR}/icons/hicolor/scalable/apps/colorshot.svg"
+        "${DATA_DIR}/icons/hicolor/scalable/apps/colorshot.svg" \
+        "${DATA_DIR}/icons/hicolor/scalable/apps/colorshot-symbolic.svg"
     rm -rf "${DATA_DIR}/colorshot/icons" "${DATA_DIR}/gnome-shell/extensions/${UUID}"
     info "ColorShot removed. Settings are still in ~/.config/colorshot."
 }
@@ -68,6 +69,10 @@ install_from() {
 
     # Launcher and its icon; the windows' app_id is colorshot, like the .desktop file.
     install -Dm644 "${src}/colorshot.svg" "${DATA_DIR}/icons/hicolor/scalable/apps/colorshot.svg"
+    # Top bar icon through GnomeKit; GNOME Shell looks it up by name in the theme.
+    if [[ -f "${src}/colorshot-symbolic.svg" ]]; then
+        install -Dm644 "${src}/colorshot-symbolic.svg" "${DATA_DIR}/icons/hicolor/scalable/apps/colorshot-symbolic.svg"
+    fi
     sed "s|^Exec=colorshot|Exec=${BIN_DIR}/colorshot|" "${src}/colorshot.desktop" |
         install -Dm644 /dev/stdin "${DATA_DIR}/applications/colorshot.desktop"
     gtk-update-icon-cache -q -t "${DATA_DIR}/icons/hicolor" >/dev/null 2>&1 || true

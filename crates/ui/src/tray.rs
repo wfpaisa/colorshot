@@ -1,4 +1,6 @@
-//! Icono de la bandeja con el menú de la app; cada entrada envía una orden a la instancia.
+//! Icono de la app con su menú; cada entrada envía una orden a la instancia. En GNOME lo
+//! dibuja GnomeKit (`colorshot_core::panel`); si no puede, queda la bandeja SNI, que necesita
+//! la extensión AppIndicator.
 use colorshot_core::command::Command;
 use colorshot_core::i18n::{self, t};
 use colorshot_core::settings::Settings;
@@ -47,28 +49,31 @@ impl Tray {
 /// Tiempo para que GNOME Shell cierre el menú con su animación.
 const MENU_CLOSE: std::time::Duration = std::time::Duration::from_millis(400);
 
+/// Envía la orden de una entrada del menú. El menú tarda en cerrarse: capturar enseguida lo
+/// deja en la imagen.
+fn from_menu(commands: &Sender<Command>, command: Command) {
+    let captures = matches!(
+        command,
+        Command::Full
+            | Command::Area
+            | Command::Window
+            | Command::Ocr
+            | Command::Color
+            | Command::Repeat
+    );
+    let commands = commands.clone();
+    std::thread::spawn(move || {
+        if captures {
+            std::thread::sleep(MENU_CLOSE);
+        }
+        let _ = commands.send(command);
+    });
+}
+
 fn item(label: &str, command: Command) -> StandardItem<Tray> {
     StandardItem {
         label: label.into(),
-        activate: Box::new(move |t: &mut Tray| {
-            let (commands, command) = (t.commands.clone(), command.clone());
-            // El menú tarda en cerrarse: capturar enseguida lo deja en la imagen.
-            let captures = matches!(
-                command,
-                Command::Full
-                    | Command::Area
-                    | Command::Window
-                    | Command::Ocr
-                    | Command::Color
-                    | Command::Repeat
-            );
-            std::thread::spawn(move || {
-                if captures {
-                    std::thread::sleep(MENU_CLOSE);
-                }
-                let _ = commands.send(command);
-            });
-        }),
+        activate: Box::new(move |t: &mut Tray| from_menu(&t.commands, command.clone())),
         ..Default::default()
     }
 }
@@ -188,28 +193,30 @@ async fn bus_alive(bus: &zbus::Connection) -> bool {
     .is_ok()
 }
 
-/// Publica el icono. Al iniciar sesión la instancia suele arrancar antes que la extensión
-/// AppIndicator: el icono se registra cuando aparece la bandeja, sin rendirse al primer fallo.
-pub fn spawn(runtime: &tokio::runtime::Handle, commands: Sender<Command>) {
-    runtime.spawn(async move {
-        let quit = commands.clone();
-        let bus = zbus::Connection::session().await.ok();
-        let handle = match (Tray {
-            commands,
-            tint: menu_tint(),
-        })
-        .assume_sni_available(true)
-        .spawn()
+/// Si alguien muestra iconos SNI (la extensión AppIndicator en GNOME).
+async fn sni_host(bus: Option<&zbus::Connection>) -> bool {
+    let Some(bus) = bus else { return false };
+    let Ok(dbus) = zbus::fdo::DBusProxy::new(bus).await else {
+        return false;
+    };
+    dbus.name_has_owner("org.kde.StatusNotifierWatcher".try_into().unwrap())
         .await
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                log::warn!("Tray unavailable: {error}");
-                return;
-            }
-        };
+        .unwrap_or(false)
+}
+
+/// Cada cuánto se vuelve a probar GnomeKit mientras se usa la bandeja.
+const RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Publica el icono. Al iniciar sesión la instancia suele arrancar antes que GnomeKit o la
+/// extensión AppIndicator: el icono aparece cuando alguno está listo, sin rendirse al primer
+/// fallo, y vuelve a GnomeKit cuando este aparece o se permite.
+pub fn spawn(runtime: &tokio::runtime::Handle, commands: Sender<Command>) {
+    let (language_tx, mut language) = tokio::sync::watch::channel(());
+    let quit = commands.clone();
+    runtime.spawn(async move {
+        let bus = zbus::Connection::session().await.ok();
         // Preferencias corre en otro proceso: el menú se rehace cuando cambia el idioma.
-        let mut language = Settings::load().language;
+        let mut current = Settings::load().language;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             // Al cerrar sesión GNOME reinicia el bus de sesión, pero este proceso puede
@@ -222,10 +229,66 @@ pub fn spawn(runtime: &tokio::runtime::Handle, commands: Sender<Command>) {
                 return;
             }
             let now = Settings::load().language;
-            if now != language {
-                language = now;
+            if now != current {
+                current = now;
                 i18n::set(now);
-                handle.update(|_| {}).await;
+                language_tx.send_replace(());
+            }
+        }
+    });
+    runtime.spawn(async move {
+        let bus = zbus::Connection::session().await.ok();
+        let mut sni: Option<ksni::Handle<Tray>> = None;
+        // El permiso se pide una sola vez, y solo si no hay otra forma de ver el icono: sin
+        // él ColorShot quedaría sin icono ni menú.
+        let mut asked = false;
+        loop {
+            let ask = !asked && !sni_host(bus.as_ref()).await;
+            asked |= ask;
+            if let Some(client) = colorshot_core::panel::connect(ask).await {
+                if let Some(handle) = sni.take() {
+                    handle.shutdown().await;
+                }
+                let shown = colorshot_core::panel::show(&client, &mut language, |command, menu| {
+                    if menu {
+                        from_menu(&commands, command);
+                    } else {
+                        let _ = commands.send(command);
+                    }
+                })
+                .await;
+                if let Err(error) = shown {
+                    log::warn!("GnomeKit refused ColorShot's icon: {error}");
+                } else {
+                    // Un idioma nuevo lo vuelve a registrar; una pausa breve evita dar vueltas
+                    // si GnomeKit se reinicia.
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                }
+            }
+            if sni.is_none() {
+                match (Tray {
+                    commands: commands.clone(),
+                    tint: menu_tint(),
+                })
+                .assume_sni_available(true)
+                .spawn()
+                .await
+                {
+                    Ok(handle) => sni = Some(handle),
+                    Err(error) => log::warn!("Tray unavailable: {error}"),
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(RETRY) => {}
+                changed = language.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    if let Some(handle) = &sni {
+                        handle.update(|_| {}).await;
+                    }
+                }
             }
         }
     });

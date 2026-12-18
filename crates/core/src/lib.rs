@@ -8,6 +8,7 @@ pub mod hotkeys;
 pub mod i18n;
 pub mod monitors;
 pub mod palettes;
+pub mod panel;
 pub mod recognize;
 pub mod save;
 pub mod settings;
