@@ -16,6 +16,9 @@ thiserror = "2"
 log = "0.4"
 tokio = { version = "1", features = ["full"] }
 url = "2"
+# Area and point selection through the shared GnomeKit GNOME Shell extension.
+gnomekit = { git = "https://github.com/wfpaisa/GnomeKit", rev = "b85872f6295d7f498f58f776bf73d81514c4566e" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"
