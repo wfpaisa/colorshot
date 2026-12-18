@@ -6,7 +6,7 @@ use colorshot_core::{
     capture::{self, Capture, Rect},
     clipboard,
     command::Command,
-    gnomekit, monitors, palettes,
+    monitors, palettes,
     recognize::{self, Recognized},
     save,
     settings::{AreaShows, ScreenCapture, Settings},
@@ -208,20 +208,7 @@ fn select(runtime: &Runtime) -> anyhow::Result<Option<windows::Shot>> {
             save::save_last_area(rect, full)?;
             return Ok(Some((image, (rect, full))));
         }
-        Err(error) => log::info!("Native selection unavailable ({error:#}), trying GnomeKit"),
-    }
-    // Without ColorShot's own extension, GnomeKit's shared one selects the area and the
-    // Screenshot portal gives the pixels; a capture it cannot map is refused, not guessed.
-    match runtime.block_on(gnomekit::select_area()) {
-        Ok(None) => return Ok(None),
-        Ok(Some(area)) => {
-            save::save_last_area(area.rect, area.full)?;
-            return Ok(Some((area.capture.image, (area.rect, area.full))));
-        }
-        Err(gnomekit::KitError::Unavailable(reason)) => {
-            log::info!("GnomeKit selection unavailable ({reason}), using egui")
-        }
-        Err(error) => return Err(error.into()),
+        Err(error) => log::info!("Native selection unavailable ({error:#}), using egui"),
     }
     let screens = screens(runtime);
     log::info!("area: monitors at {:?}", windows::since_start());
@@ -366,15 +353,8 @@ fn pick_color(runtime: &Runtime) -> anyhow::Result<()> {
             palettes::parse_hex(&selected)
         }
         Err(error) => {
-            log::info!("Native color picker unavailable ({error:#}), trying GnomeKit");
-            match runtime.block_on(gnomekit::pick_point()) {
-                Ok(picked) => picked.map(gnomekit::Picked::rgb),
-                Err(gnomekit::KitError::Unavailable(reason)) => {
-                    log::info!("GnomeKit color picker unavailable ({reason}), using egui");
-                    pick_color_egui(runtime)?
-                }
-                Err(error) => return Err(error.into()),
-            }
+            log::info!("Native color picker unavailable ({error:#}), using egui");
+            pick_color_egui(runtime)?
         }
     };
     if let Some(rgb) = rgb {

@@ -75,11 +75,6 @@ async fn portal(interactive: bool) -> Result<Capture, CaptureError> {
     log::info!("portal: answered in {:?}", started.elapsed());
     load_and_remove(&path)
 }
-/// One non-interactive capture of the whole desktop through the Screenshot portal only, with
-/// no other tool behind it: its size is what GnomeKit's capture map checks.
-pub async fn portal_full() -> Result<Capture, CaptureError> {
-    portal(false).await
-}
 pub async fn capture_full() -> Result<Capture, CaptureError> {
     let error = match portal(false).await {
         Ok(capture) => return Ok(capture),

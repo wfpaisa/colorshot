@@ -60,7 +60,7 @@
 | `zbar` (`zbarimg`) | Read QR and bar codes |
 | `zenity` | "Open File" dialog |
 | `libnotify` (`notify-send`) | Notifications |
-| [GnomeKit](https://github.com/wfpaisa/GnomeKit) or the [AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/) GNOME extension | Top bar icon ([GnomeKit](docs/gnomekit.md#top-bar-icon) first, the tray otherwise) |
+| [AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/) GNOME extension | Tray icon |
 
 <details>
 <summary>Install dependencies</summary>
@@ -105,12 +105,6 @@ and pointer coordinates. Scroll to zoom, hold Shift for fine movement or use the
 arrow keys to step a single image pixel. Right-click to keep extra colors, then
 click or press Enter to copy. Esc exits without copying. Extra colors are saved
 to the palette when the picker closes.
-
-Without the `colorshot@wfelipe.com` extension, ColorShot uses
-[GnomeKit](https://github.com/wfpaisa/GnomeKit), a GNOME Shell extension shared with other
-apps, when it is installed: its selector picks the area or the point, and the pixels come from
-the desktop's Screenshot portal. See [docs/gnomekit.md](docs/gnomekit.md) for what each path
-covers.
 
 Pick a version with `bash -s -- --version v0.1.0`. You can also download the archive from
 [Releases](https://github.com/wfpaisa/colorshot/releases), extract it and run `./install.sh`.
