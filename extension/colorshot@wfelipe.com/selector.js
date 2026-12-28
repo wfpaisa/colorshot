@@ -90,6 +90,10 @@ export class Overlay {
                 }).catch(reject);
             }
             this.actor.connect('captured-event', (_actor, event) => {
+                // Mutter no admite que se detengan los cruces del puntero y avisa en el registro.
+                const type = event.type();
+                if (type === Clutter.EventType.ENTER || type === Clutter.EventType.LEAVE)
+                    return Clutter.EVENT_PROPAGATE;
                 try {
                     this.handle(event, resolve);
                 } catch (error) {

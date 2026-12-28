@@ -10,10 +10,22 @@ pub const APPINDICATOR_URL: &str =
     "https://extensions.gnome.org/extension/615/appindicator-support/";
 
 // La extensión va dentro del binario: el asistente la instala aunque se haya compilado a mano.
-const FILES: [(&str, &str); 2] = [
+const FILES: [(&str, &str); 5] = [
     (
         "extension.js",
         include_str!("../../../extension/colorshot@wfelipe.com/extension.js"),
+    ),
+    (
+        "selector.js",
+        include_str!("../../../extension/colorshot@wfelipe.com/selector.js"),
+    ),
+    (
+        "colorPicker.js",
+        include_str!("../../../extension/colorshot@wfelipe.com/colorPicker.js"),
+    ),
+    (
+        "popupShortcuts.js",
+        include_str!("../../../extension/colorshot@wfelipe.com/popupShortcuts.js"),
     ),
     (
         "metadata.json",
@@ -145,4 +157,26 @@ pub fn install() -> std::io::Result<()> {
         std::fs::write(dir.join(name), text)?;
     }
     enable(UUID)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Un módulo que falte en `FILES` deja la extensión sin cargar.
+    #[test]
+    fn embeds_every_extension_file() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../extension/colorshot@wfelipe.com"
+        );
+        let mut on_disk: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        let mut embedded: Vec<String> = FILES.iter().map(|(name, _)| name.to_string()).collect();
+        on_disk.sort();
+        embedded.sort();
+        assert_eq!(embedded, on_disk);
+    }
 }
